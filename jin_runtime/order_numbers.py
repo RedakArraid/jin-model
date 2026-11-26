@@ -195,7 +195,16 @@ def _explicit_geometry_prefix_is_compatible(
             or candidate_base == identifier_base
             or separator_only_equivalent
         )
-        and (candidate.get("page") == evidence.get("page") or repeated_suffix)
+        and (
+            candidate.get("page") == evidence.get("page")
+            or repeated_suffix
+            or (
+                isinstance(evidence.get("page"), int)
+                and candidate.get("page") == evidence["page"] + 1
+                and "/" in identifier
+                and candidate_base == identifier_base
+            )
+        )
     )
 
 

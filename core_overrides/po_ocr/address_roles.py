@@ -121,10 +121,54 @@ def _address_confidence(addr: Address, component_confidence: dict[str, float] | 
     conf = 0.78 * structural_score + 0.22 * completeness
     if status == "INVALID_OR_INCOMPLETE":
         conf = min(conf, 0.59)
+    if component_confidence.get("postal_code", 1.0) < 0.85:
+        # An OCR-repaired first digit can be useful for review without making
+        # the full delivery address look source-certain.
+        conf = min(conf, 0.89)
     return round(max(0.0, min(0.99, conf)), 4)
 
 
-def _find_evidence(pages: list[PageResult], party: Party, addr: Address) -> Evidence:
+def _find_evidence(pages: list[PageResult], party: Party, addr: Address,
+                   role: str | None = None) -> Evidence:
+    if role in {"ship_to", "bill_to"} and addr.line1:
+        # A recipient name may also appear in the issuer's letterhead. Prefer
+        # the street inside the explicitly labelled destination block.
+        for page in pages:
+            unit = page.width / 595.0 if page.source_type in {"scan_ocr", "image_ocr"} else 1.0
+            rows = all_rows([page], y_factor=0.46)
+            segments = [
+                {"text": text, "bbox": bbox, "words": words}
+                for row in rows for text, bbox, words in _split_visual_row(row, page)
+            ]
+            for anchor_role, anchor in _explicit_role_anchors(segments, unit):
+                if anchor_role != role:
+                    continue
+                ax, _, _, ay2 = anchor["bbox"]
+                for row in rows:
+                    if not (ay2 < row.bbox[1] < ay2 + page.height * 0.18):
+                        continue
+                    selected = [word for word in row.words if word.bbox[0] >= ax - 25 * unit]
+                    source = " ".join(word.text for word in selected).strip()
+                    if source and _fold(addr.line1) in _fold(source):
+                        # The neighbouring supplier can share this PDF row.
+                        # Cite only the contiguous address words, not its
+                        # postal code or city from the next column.
+                        target = _fold(addr.line1)
+                        for start in range(len(selected)):
+                            for end in range(start + 1, len(selected) + 1):
+                                subset = selected[start:end]
+                                if _fold(" ".join(word.text for word in subset)) == target:
+                                    selected = subset
+                                    source = " ".join(word.text for word in selected)
+                                    break
+                            if _fold(source) == target:
+                                break
+                        bbox = (min(word.bbox[0] for word in selected),
+                                min(word.bbox[1] for word in selected),
+                                max(word.bbox[2] for word in selected),
+                                max(word.bbox[3] for word in selected))
+                        return Evidence(page=page.page, bbox=bbox, source_text=source,
+                                        extraction_method="business_address_role")
     candidates: list[str] = []
     if party.name:
         candidates.append(party.name)
@@ -164,6 +208,9 @@ ROLE_BLOCK_LABELS = {
 }
 ROLE_BLOCK_LABELS["ship_to"].extend(["livraison a l'adresse", "livraison à l'adresse"])
 ROLE_BLOCK_LABELS["ship_to"].append("a livrer a")
+# In low-resolution scans the leading A of ADRESSE can be read as H. Keep
+# this OCR variant restricted to the full delivery-role phrase.
+ROLE_BLOCK_LABELS["ship_to"].append("hdresse de livraison")
 
 _ROLE_STOP_TOKENS = (
     "code client", "n° accord", "no accord", "date de livraison", "mode de règlement", "mode de reglement",
@@ -858,6 +905,25 @@ def build_business_addresses(result, pages: list[PageResult], config: dict | Non
         party = getattr(result, role, None)
         if not _party_has_content(party) or not _nonempty_address(party.address):
             continue
+        # A free-form addressee parser can put a clearly postal site line in
+        # ``department`` when the actual address contains only a postcode.
+        # Preserve its source text, but type it as a site rather than an
+        # organisational department. Do this before validation/formatting.
+        site_department = str(party.department or "").strip()
+        if (
+            role in {"ship_to", "deliver_to"}
+            and party.address.postal_code
+            and not party.address.street
+            and not party.address.industrial_zone
+            and re.match(
+                r"^(?:ZONE\s+(?:ARTISANALE|INDUSTRIELLE|D['’]?ACTIVIT[ÉE]S?)|Z\.?\s*[IAE]\.?)\b",
+                site_department, re.I,
+            )
+        ):
+            party.address.industrial_zone = site_department
+            party.department = None
+            if _fold(party.contact.department) == _fold(site_department):
+                party.contact.department = None
         infer_country = bool(cfg.get("infer_country_from_postal_pattern", True))
         addr, component_confidence, parse_warnings = parse_address(party.address, infer_country=infer_country)
         validation_status, validation_score, validation_warnings = local_validation(addr, component_confidence)
@@ -865,7 +931,7 @@ def build_business_addresses(result, pages: list[PageResult], config: dict | Non
         if addr_conf < min_conf:
             continue
         role_conf = float(EXPLICIT_ROLE_CONFIDENCE.get(role, 0.90))
-        evidence = _find_evidence(pages, party, addr)
+        evidence = _find_evidence(pages, party, addr, role=role)
         conf = round(min(0.99, 0.55 * role_conf + 0.45 * addr_conf), 4)
         fp = address_fingerprint(addr)
         warnings: list[str] = list(dict.fromkeys(parse_warnings + validation_warnings))

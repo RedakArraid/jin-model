@@ -304,6 +304,25 @@ def parse_address(addr: Address, *, infer_country: bool = True) -> tuple[Address
 
     # Postal code/city/CEDEX, avoiding routing numbers.
     cp, city, cedex, cedex_number = _extract_postal_city(lines, routing_spans)
+    postal_ocr_recovered = False
+    postal_ocr_source_line = None
+    if not cp and any(STREET_RE.match(line) or ZONE_RE.search(line) for line in lines):
+        # OCR may replace only the first digit of a French CEDEX postcode and
+        # remove the gap before the city ("B9107SENS CEDEX" -> "89107 SENS
+        # CEDEX"). Require a complete street/zone and a CEDEX locality so an
+        # arbitrary alphanumeric customer code is never promoted to postcode.
+        leading_digit = {"B": "8", "O": "0", "S": "5", "I": "1", "L": "1"}
+        for line in reversed(lines):
+            match = re.fullmatch(
+                r"([BOSIL])(\d{4})\s*([A-Za-z][A-Za-z .'-]{2,80}\bCEDEX(?:\s+\d{1,2})?)",
+                line.strip(), flags=re.I,
+            )
+            if match:
+                cp = leading_digit[match.group(1).upper()] + match.group(2)
+                city, cedex, cedex_number = _split_city_cedex(match.group(3))
+                postal_ocr_recovered = bool(city)
+                postal_ocr_source_line = line if postal_ocr_recovered else None
+                break
     routing_numbers = set(re.findall(r"\d{2,10}", " ".join(routing_spans)))
     inherited_postal_conflict = bool(
         out.postal_code and str(out.postal_code) in routing_numbers
@@ -319,7 +338,9 @@ def parse_address(addr: Address, *, infer_country: bool = True) -> tuple[Address
         warnings.append("postal_code_removed_routing_conflict")
     if cp:
         out.postal_code = cp
-        conf["postal_code"] = 0.995
+        conf["postal_code"] = 0.76 if postal_ocr_recovered else 0.995
+        if postal_ocr_recovered:
+            warnings.append("postal_code_first_digit_ocr_recovered")
     if city:
         out.city = city
         conf["city"] = 0.985
@@ -426,8 +447,11 @@ def parse_address(addr: Address, *, infer_country: bool = True) -> tuple[Address
         conf["street_name"] = 0.985
         conf["street"] = 0.985
 
-    # Explicit country.
-    explicit = None
+    # Explicit country. Some purchase-order systems print the ISO-3166 alpha-3
+    # value on a separate line; matching "FRA" as a substring would mistake
+    # "FRAIS" for a country, so require the complete line.
+    explicit_country_line = next((line for line in lines if _fold(line) == "fra"), None)
+    explicit = ("France", "FR") if explicit_country_line else None
     for token, value in COUNTRIES.items():
         if token in folded:
             explicit = value
@@ -447,10 +471,14 @@ def parse_address(addr: Address, *, infer_country: bool = True) -> tuple[Address
     typed_folded = {_fold(x) for x in (
         out.building, out.residence, out.industrial_zone, out.business_park,
         out.po_box, out.tsa, out.cs, out.street, f"{out.postal_code or ''} {out.city or ''}".strip(),
-        out.country, street_source_line, f"{out.city}, {out.postal_code}" if out.city and out.postal_code else None,
+        out.country, explicit_country_line, street_source_line, f"{out.city}, {out.postal_code}" if out.city and out.postal_code else None,
     ) if x}
     complements: list[str] = []
     for line in lines:
+        if postal_ocr_recovered and line == postal_ocr_source_line:
+            # The raw OCR line remains in raw_lines, but must not be printed a
+            # second time as an unrelated address complement.
+            continue
         lf = _fold(line)
         if not lf or any(t and (lf == t or t in lf) for t in typed_folded):
             continue

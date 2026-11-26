@@ -794,6 +794,7 @@ def _extract_geometry_table_items_v46(pages, config: dict, default_currency: str
         typed_columns = {}
         typed_regions = {}
         header_idx=None; anchors={}
+        supplier_reference_right = False
         for idx,row in enumerate(rows):
             if _row_center_safe(row)>pg.height*float(cfg.get("geometry_table_max_header_y_ratio", 0.68)):
                 continue
@@ -807,6 +808,11 @@ def _extract_geometry_table_items_v46(pages, config: dict, default_currency: str
             for w in row.words:
                 wl=header_token(w.text)
                 if ("reference" in wl or wl in {"article", "sku"}) and "reference" not in anchors: anchors["reference"]=center(w)
+                if wl == "ref" and "reference" in anchors and center(w) > anchors["reference"]:
+                    following = [_fold(other.text) for other in row.words if 0 <= other.bbox[0] - w.bbox[2] <= pg.width * 0.04]
+                    if any(token in {"four", "fournisseur", "supplier", "vendor"} for token in following):
+                        anchors.setdefault("secondary", center(w))
+                        supplier_reference_right = True
                 if "adressage" in wl or ("code" in wl and "reference" not in wl): anchors.setdefault("secondary", center(w))
                 if "designation" in wl or "description" in wl or "libelle" in wl: anchors["description"]=center(w)
                 if wl in {"famille", "family", "gamme", "range"}: anchors["product_family"]=center(w)
@@ -1124,6 +1130,12 @@ def _extract_geometry_table_items_v46(pages, config: dict, default_currency: str
             code_word=None
             for w in left:
                 t=w.text.strip()
+                # Customer references can be grouped inside one PDF word with
+                # narrow no-break spaces ("136 394"). Keep those groups as one
+                # identifier, without joining independent neighbouring cells.
+                compact_grouped = re.sub(r"[\s\u00a0\u202f]", "", t)
+                if compact_grouped != t and re.fullmatch(r"\d{5,15}", compact_grouped):
+                    t = compact_grouped
                 if len(t)<=max_mat and sum(ch.isdigit() for ch in t)>=min_digits and re.fullmatch(r"[A-Za-z0-9._/-]+", t):
                     code_word=w; break
                 if re.match(r"^(?:ECO|D3EE|DEEE|WEEE)", t, flags=re.I):
@@ -1142,6 +1154,9 @@ def _extract_geometry_table_items_v46(pages, config: dict, default_currency: str
                     current=None
                 continue
             code=code_word.text.strip()
+            compact_code = re.sub(r"[\s\u00a0\u202f]", "", code)
+            if compact_code != code and re.fullmatch(r"\d{5,15}", compact_code):
+                code = compact_code
             secondary=None
             secondary_words=[]
             barcode_word=None
@@ -1197,6 +1212,10 @@ def _extract_geometry_table_items_v46(pages, config: dict, default_currency: str
                 max(word.bbox[2] for word in secondary_words)
                 if secondary_words else sec_desc_boundary
             )
+            if supplier_reference_right and secondary_words:
+                # "Nombre" (pack count) lies between Ref Four and Designation.
+                # Do not prepend "1 PCE" to the product name.
+                row_desc_start = max(row_desc_start, desc_x - max(8.0, pg.width * 0.012))
             desc_words=[w.text for w in left if w is not code_word and w is not barcode_word and id(w) not in secondary_word_ids and (sec_x is None or center(w)>=row_desc_start)
                         and (unit_anchor is None or center(w)<unit_anchor-15)
                         and (auxiliary_start is None or center(w)<auxiliary_start)
@@ -1209,6 +1228,9 @@ def _extract_geometry_table_items_v46(pages, config: dict, default_currency: str
                               if desc_family_boundary<=center(w)<family_quantity_boundary]
                 product_family=" ".join(family_words).strip() or None
             unit_words=[w.text.strip("|[]") for w in row.words if unit_anchor is not None and abs(center(w)-unit_anchor)<max(15,pg.width*0.012)]
+            if not unit_words:
+                unit_words=[w.text for w in row.words if qx < center(w) < qp
+                            and re.fullmatch(r"(?:PCE|PIECE|PCS|EA|UN|U|KG|M|L)", w.text, re.I)]
             kind=_fee_kind(f"{code} {desc}")
             if kind and re.search(r"\b(?:frais\s+de\s+(?:port|livraison)|shipping|freight)\b",low):
                 kind="shipping"
@@ -1252,11 +1274,12 @@ def _extract_geometry_table_items_v46(pages, config: dict, default_currency: str
             secondary_is_customer_left=(
                 secondary is not None and sec_x is not None and sec_x<ref_x
             )
+            secondary_is_supplier_right=bool(secondary and supplier_reference_right and sec_x is not None and sec_x>ref_x)
             supplier_reference=(
-                secondary if secondary_is_customer_left else code
+                secondary if secondary_is_customer_left or secondary_is_supplier_right else code
             )
             customer_reference=(
-                code if secondary_is_customer_left else secondary
+                code if secondary_is_customer_left or secondary_is_supplier_right else secondary
             )
             current=LineItem(
                 line_number=str(len(items)+1), material_number=supplier_reference,
@@ -2692,7 +2715,7 @@ def _semantic_text_table_items_v68(pages, config: dict, default_currency="EUR"):
 
     two_row_description = re.compile(
         rf"^(?P<description>.+?)\s+(?P<quantity>{number})\s+"
-        rf"[|\[(<Iil]*\s*(?P<week>\d{{1,3}}\s*/\s*\d{{2,4}})\s*$",
+        rf"[|\[{{(<Iil]*\s*(?P<week>\d{{1,3}}\s*/\s*\d{{2,4}})\s*$",
         re.I,
     )
     two_row_detail = re.compile(
@@ -4975,6 +4998,7 @@ def _explicit_charge_kind_v62(text: str | None) -> str | None:
     if (
         re.search(r"(?<![a-z0-9])(?:deee|d3ee|weee)(?=$|[\s_./:+-]|\d)", low)
         or re.search(r"\beco[- ]?(?:partici?pation|contribution|mobilier)\b", low)
+        or re.search(r"\bcontribution\s+rep\b", low)
     ):
         return "environmental_fee"
     if (
@@ -6922,8 +6946,8 @@ def _enhance_column_labeled_parties_v47(po, pages, config: dict):
     for idx,row in enumerate(rows):
         low=_fold(row.text)
         if _row_center_safe(row)>h*0.62: break
-        if "adresse de livraison" not in low: continue
-        addr_word=next((x for x in row.words if _fold(x.text)=="adresse"),None)
+        if not re.search(r"\b(?:adresse|hdresse) de livraison\b",low): continue
+        addr_word=next((x for x in row.words if _fold(x.text) in {"adresse","hdresse"}),None)
         if not addr_word: continue
         left=max(0.0,addr_word.bbox[0]-page_width*0.025); right=page_width
         # If another label exists to the right, stop before it.
@@ -7625,8 +7649,28 @@ def _merge_explicit_page_charges_v63(po, pages, config: dict):
             ):
                 continue
             kind = _explicit_charge_kind_v62(row.text)
+            if not kind and page.source_type in {"scan_ocr", "image_ocr"}:
+                # Some scans print a two-line "PORT & EMBALLAGE" group with
+                # EMBALLAGE and FRAIS amounts on separate baselines. Their
+                # merged full-page OCR text is not a single shipping total.
+                nearby = page_rows[max(0, row_index - 2):row_index + 3]
+                group_visible = any(re.search(r"\bport\s*(?:&\s*)?emballage\b", _fold(other.text))
+                                    for other in nearby)
+                if group_visible and re.match(r"^emballage\s+\d", low):
+                    kind = "packaging"
+                elif re.search(r"\bport\s*(?:&\s*)?emballage\b", low) and re.search(r"\bfrais\b", low):
+                    kind = "shipping"
             if not kind:
                 continue
+            if kind == "environmental_fee" and row.bbox[1] > page.height * 0.70:
+                preceding = page_rows[max(0, row_index - 8):row_index]
+                following = page_rows[row_index + 1:row_index + 8]
+                # A second-page summary repeats per-item REP/DEEE amounts.
+                # It is not another charge when bracketed by Total HT and
+                # HT + Eco-taxes on the same summary grid.
+                if (any(re.search(r"\btotal\s+ht\b", _fold(prior.text)) for prior in preceding)
+                        and any(re.search(r"\bht\s*\+\s*eco[- ]?taxes\b", _fold(later.text)) for later in following)):
+                    continue
             # An Eco-mobilier subtotal is often printed as an unnumbered row
             # between TOTAL CONDITIONNEMENT and HT Eco-taxes. It repeats the
             # per-item fee and must not become a second charge.
@@ -8242,6 +8286,84 @@ def _reconcile_printed_net_with_lines_and_tax_v5201(po, pages, config: dict):
         value is None or abs(float(value) - expected) > tolerance
         for value in old_values
     ))
+
+
+def _reconcile_scanned_footer_arithmetic_v5205(po, pages, config: dict):
+    """Recover a scan's footer TTC only when item sum and printed TVA agree.
+
+    Small footer labels can vanish from full-page OCR while the right-aligned
+    amount and EUR survive. A lone amount is not evidence by itself: require
+    complete item arithmetic, an extracted tax amount, and a unique monetary
+    value beside the currency in the bottom/right footer.
+    """
+    from po_ocr.extract import all_rows
+    from po_ocr.normalize import parse_number
+    import re
+
+    if not config.get("layout", {}).get("scanned_footer_arithmetic_v5205", True):
+        return po, 0
+    if not po.lines or po.additional_charges:
+        return po, 0
+    totals = po.totals
+    if any(getattr(totals, name, None) not in (None, 0) for name in (
+        "total_freight", "total_shipping", "total_surcharge", "total_discount",
+        "rounding", "total_admin_fees", "total_packaging", "total_other_fees",
+    )):
+        return po, 0
+    tax = totals.total_vat or totals.total_tax
+    if tax is None or any(line.line_total is None or line.quantity is None or line.unit_price is None for line in po.lines):
+        return po, 0
+    for line in po.lines:
+        computed = float(line.quantity) * float(line.unit_price)
+        if abs(computed - float(line.line_total)) > max(0.04, abs(computed) * 0.0001):
+            return po, 0
+    net = round(sum(float(line.line_total) for line in po.lines), 2)
+    gross = round(net + float(tax), 2)
+    tolerance = max(0.04, abs(gross) * 0.0001)
+    if net <= 0 or gross <= 0 or float(tax) <= 0:
+        return po, 0
+    for name in ("subtotal", "total_net", "total_before_tax"):
+        value = getattr(totals, name, None)
+        if value is not None and abs(float(value) - net) > tolerance:
+            return po, 0
+    for name in ("total_gross", "grand_total", "amount_due", "total_after_tax"):
+        value = getattr(totals, name, None)
+        if value is not None and abs(float(value) - gross) > tolerance:
+            return po, 0
+    candidates = []
+    tax_supported = False
+    for page in pages or []:
+        if page.source_type not in {"scan_ocr", "image_ocr"}:
+            continue
+        for row in all_rows([page], y_factor=0.50):
+            if row.bbox[1] >= page.height * 0.75 and re.search(
+                r"\b(?:mt|montant|total|valeur)\s+tva\b", _fold(row.text)
+            ) and any(
+                re.fullmatch(r"\d[\d .]*[,.]\d{2}", word.text)
+                and (value := parse_number(word.text)) is not None
+                and abs(float(value) - float(tax)) <= tolerance
+                for word in row.words
+            ):
+                tax_supported = True
+            if row.bbox[1] < page.height * 0.84:
+                continue
+            currency_words = [word for word in row.words if word.text.upper().strip(".:") == "EUR"]
+            if not currency_words:
+                continue
+            for word in row.words:
+                if word.bbox[0] < page.width * 0.78 or not re.fullmatch(r"\d[\d .]*[,.]\d{2}", word.text):
+                    continue
+                amount = parse_number(word.text)
+                if amount is None or abs(float(amount) - gross) > tolerance:
+                    continue
+                if any(0 <= currency.bbox[0] - word.bbox[2] <= page.width * 0.08 for currency in currency_words):
+                    candidates.append((page.page, round(float(amount), 2)))
+    if not tax_supported or len(candidates) != 1:
+        return po, 0
+    totals.subtotal = totals.total_net = totals.total_before_tax = net
+    totals.total_gross = totals.grand_total = totals.amount_due = totals.total_after_tax = gross
+    totals.currency = totals.currency or "EUR"
+    return po, 1
 
 
 def _sanitize_double_counted_shipping_v47(po, config: dict):
@@ -9627,6 +9749,9 @@ def enhance_purchase_order_with_native_structure(po, tables, pages, config: dict
     po = _strict_text_totals_v48(po, pages, config, default_currency=default_currency)
     po, parser_diag["printed_net_arithmetic_reconciliations"] = (
         _reconcile_printed_net_with_lines_and_tax_v5201(po, pages, config)
+    )
+    po, parser_diag["scanned_footer_arithmetic_reconciliations"] = (
+        _reconcile_scanned_footer_arithmetic_v5205(po, pages, config)
     )
     po, parser_diag["tax_identifier_total_repairs"] = (
         _sanitize_tax_identifier_totals_v5174(po, config)

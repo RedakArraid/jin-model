@@ -71,6 +71,8 @@ HEADER_ALIASES = {
     "date": {"date", "delivery", "livraison", "lieferdatum"},
 }
 
+HEADER_ALIASES["quantity"].update({"quantites", "quantités"})
+
 CUSTOMER_MATERIAL_QUALIFIERS = {
     "interne", "internal", "client", "customer", "acheteur", "buyer",
     "cust", "kunden",
@@ -445,13 +447,18 @@ def _column_headers_from_rows(rows: list[TextRow]) -> dict[str, float]:
                         break
 
     columns = {key: statistics.fmean(values) for key, values in found.items()}
+    # Native PDF header coordinates are ~595 pt wide; OCR coordinates can be
+    # 2-4k px wide. A fixed 105-unit qualifier radius loses a second-line
+    # "REFERENCE FOURNISSEUR" label in scanned tables.
+    header_extent = max((word.bbox[2] for row in rows for word in row.words), default=0.0)
+    qualifier_radius = max(105.0, header_extent * 0.105)
     assigned: set[str] = set()
     unresolved: list[float] = []
     for center in sorted(material_headers):
         nearby = [
             (abs(center - qualifier_center), role)
             for role, qualifier_center in qualifiers
-            if abs(center - qualifier_center) <= 105.0
+            if abs(center - qualifier_center) <= qualifier_radius
         ]
         role = min(nearby)[1] if nearby else None
         if role and role not in assigned:
@@ -901,6 +908,10 @@ def extract_totals(rows: list[TextRow], default_currency: str = "EUR") -> Totals
                 continue
             m = re.search(pattern, row.text, flags=re.I)
             if m:
+                if attr == "total_shipping" and len(re.findall(r"\d+[,.]\d{2}\b", m.group(1))) != 1:
+                    # OCR can merge distinct PORT/EMBALLAGE fees into one row.
+                    # Never concatenate two prices into a fictitious freight total.
+                    continue
                 nums = re.findall(r"[-+]?\d[\d .,'-]*(?:[.,]\d+)?", m.group(1))
                 if nums:
                     value = parse_number(nums[-1])
@@ -1313,6 +1324,28 @@ def _looks_like_item_code(token: str) -> bool:
     return has_digit and (has_alpha or len(re.sub(r"\D", "", t)) >= 6) and bool(re.fullmatch(r"[A-Za-z0-9._/\-]+", t))
 
 
+def _paired_alpha_customer_code(left_tokens: list[WordToken], material_x: float,
+                                qty_x: float, page_width: float) -> WordToken | None:
+    """Allow an OCR-letter-only customer code only beside a numeric supplier ref.
+
+    OCR frequently reads a leading zero as ``O``. An alphabetic token on its
+    own is never a material reference, but a short left-column code followed
+    on the same row by a 9-15 digit orderable reference is a safe row anchor.
+    """
+    candidates = [word for word in left_tokens
+                  if re.fullmatch(r"[A-Z]{5,10}", word.text.strip("[](){}:;,. |"))
+                  and abs(word.bbox[0] - material_x) <= max(160.0, page_width * 0.08)]
+    for candidate in sorted(candidates, key=lambda word: word.bbox[0]):
+        if any(
+            word.bbox[0] > candidate.bbox[2]
+            and word.bbox[0] < qty_x - page_width * 0.02
+            and re.fullmatch(r"\d{9,15}", word.text.strip("[](){}:;,. |"))
+            for word in left_tokens
+        ):
+            return candidate
+    return None
+
+
 def extract_multiline_lines_from_pages(pages: list[PageResult], default_currency: str = "EUR", min_header_matches: int = 3) -> list[LineItem]:
     """Segment line-item tables where an article code and its numeric detail live on different OCR rows."""
     for page in pages:
@@ -1350,6 +1383,11 @@ def extract_multiline_lines_from_pages(pages: list[PageResult], default_currency
                 break
             left_tokens = [w for w in row.words if w.bbox[0] <= anchor_right]
             id_tokens = [w for w in left_tokens if _looks_like_item_code(w.text)]
+            alpha_customer_code = _paired_alpha_customer_code(
+                left_tokens, material_x, qty_x, page.width
+            )
+            if alpha_customer_code is not None:
+                id_tokens.insert(0, alpha_customer_code)
             if id_tokens:
                 first = min(id_tokens, key=lambda w: w.bbox[0])
                 if any(word.bbox[2] <= first.bbox[0] and re.search(r"[A-Za-z]{2}", word.text)
@@ -1634,6 +1672,14 @@ def extract_multiline_lines_from_pages(pages: list[PageResult], default_currency
                         line_notes.append(clean_text(r.text) or r.text)
 
             price_for_amount = net_price if net_price is not None else unit_price
+            if (
+                re.fullmatch(r"[A-Z]{5,10}", clean_code(first_token.text))
+                and supplier_ref and re.fullmatch(r"\d{9,15}", supplier_ref)
+            ):
+                # The stacked anchor is the customer's OCR code, not another
+                # spelling of the numeric orderable supplier reference.
+                customer_material = clean_code(first_token.text)
+                material = supplier_ref
             line_amount = (
                 round(float(qty) * float(price_for_amount), 6)
                 if qty is not None and price_for_amount is not None else None
