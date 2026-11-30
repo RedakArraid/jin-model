@@ -1072,8 +1072,110 @@ def _repair_selected_delivery_party(
         po["requires_human_review"] = False
 
 
+def _recover_explicit_delivery_reminder(payload: dict[str, Any], po: dict[str, Any]) -> None:
+    addresses = po.get("business_addresses") or []
+    candidates = [block for block in addresses if block.get("role") == "ship_to"]
+    if len(candidates) != 1:
+        return
+    primary = candidates[0]
+    primary_address = _address(primary)
+    primary_postal = _text(primary_address.get("postal_code"))
+    street = _text(primary_address.get("street"))
+    party = _text(primary.get("party_name"))
+    if street and party and not primary_address.get("house_number"):
+        suffix = re.search(r"\s+(\d{1,5}[A-Z])$", party, re.I)
+        if suffix and any(
+            re.search(rf"\b{re.escape(suffix.group(1))}\s+{re.escape(_norm(street))}\b", _norm(page.get("text")))
+            for page in payload.get("pages") or []
+        ):
+            primary_address["house_number"] = suffix.group(1)
+            primary["party_name"] = party[:suffix.start()]
+            if primary.get("formatted_address"):
+                primary["formatted_address"] = f"{suffix.group(1)} {primary['formatted_address']}"
+    reminder = re.compile(
+        r"(?im)^\s*>?\s*(?:NOUS VOUS RAPPELONS QUE\s+)?L.?ADRESSE DE LIVRAISON EST\s*:\s*\n"
+        r"(?P<party>[^\n]+?)\s+-\s+(?P<house>\d{1,5}[A-Z]?)\s+"
+        r"(?P<street>(?:RUE|AVENUE|ROUTE|BOULEVARD|CHEMIN|IMPASSE)\s+[^\n]+?)\s+"
+        r"(?P<postal>\d{5})\s+(?P<city>[^\W\d_][^\n]{1,50})$"
+    )
+    def signature(address: dict[str, Any]) -> tuple:
+        return (
+            address.get("postal_code"),
+            _street_signature(address.get("street") or ""),
+            _norm(address.get("house_number")),
+        )
+
+    seen = {signature(primary_address)}
+    for page in payload.get("pages") or []:
+        for match in reminder.finditer(page.get("text") or ""):
+            fields = match.groupdict()
+            address = {
+                "house_number": fields["house"],
+                "street": fields["street"],
+                "postal_code": fields["postal"],
+                "city": fields["city"],
+            }
+            key = signature(address)
+            if not primary_postal or key in seen:
+                continue
+            seen.add(key)
+            label = f"{fields['house']} {fields['street']}, {fields['postal']} {fields['city']}"
+            addresses.append({
+                "address_id": f"delivery_reminder_{page.get('page')}_{match.start()}",
+                "role": "ship_to",
+                "role_label": "Rappel de livraison",
+                "party_name": fields["party"],
+                "address": address,
+                "formatted_address": label,
+                "role_confidence": 0.98,
+                "address_confidence": 0.98,
+                "evidence": {"page": page.get("page"), "source_text": match.group(),
+                             "extraction_method": "explicit_delivery_reminder"},
+            })
+
+
+def _reconcile_supplier_order_contacts(payload: dict[str, Any], po: dict[str, Any]) -> None:
+    supplier = po.get("supplier") or {}
+    if not supplier.get("code"):
+        return
+    source = "\n".join(page.get("text") or "" for page in payload.get("pages") or [])
+    if not re.search(r"(?im)^COMMANDE FOURNISSEUR\s*$", source):
+        return
+    match = re.search(
+        rf"(?im)^Fournisseur\.+[ \t]+{re.escape(supplier['code'])}\s+"
+        r"T[ée]l\.?[ \t]*(\d{10})[ \t]*\nFax\.?[ \t]*(\d{10})\b", source,
+    )
+    if not match:
+        return
+    phone, fax = match.groups()
+    supplier.update(phone=phone, fax=fax)
+    supplier["contact"] = {**(supplier.get("contact") or {}), "phone": phone, "fax": fax}
+    buyer = po.get("buyer") or {}
+    for contact in (buyer, buyer.get("contact") or {}):
+        if re.sub(r"\D", "", str(contact.get("phone") or "")) == phone:
+            contact.pop("phone", None)
+    for block in po.get("business_addresses") or []:
+        if block.get("role") != "supplier":
+            continue
+        block.update(contact_phone=phone, contact_fax=fax)
+        address = _address(block)
+        if _norm(address.get("address_complement")) == "ADRESSE DE LIVRAISON":
+            address.pop("address_complement", None)
+            address["raw_lines"] = [
+                line for line in address.get("raw_lines") or []
+                if _norm(line) != "ADRESSE DE LIVRAISON"
+            ]
+            block["formatted_address"] = re.sub(
+                r",\s*adresse de livraison\b", "", block.get("formatted_address") or "", flags=re.I,
+            )
+
+
 def enrich_delivery_addresses(payload: dict[str, Any]) -> dict[str, Any]:
     """Attach the clean view to delivery blocks and expose selection metadata."""
+    po = _find_purchase_order(payload)
+    if po:
+        _reconcile_supplier_order_contacts(payload, po)
+        _recover_explicit_delivery_reminder(payload, po)
     seen: set[int] = set()
     delivery_blocks: list[dict[str, Any]] = []
     for addresses in _address_lists(payload):
@@ -1088,7 +1190,6 @@ def enrich_delivery_addresses(payload: dict[str, Any]) -> dict[str, Any]:
             block["formatted_address_clean"] = clean.get("one_line")
             delivery_blocks.append(block)
 
-    po = _find_purchase_order(payload)
     if po:
         # The verbose core response may expose copied address lists at several
         # levels. Selection must use only the canonical purchase-order list.

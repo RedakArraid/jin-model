@@ -64,6 +64,9 @@ class ResolvedMaterialReference:
     match: MaterialReferenceMatch
 
 
+_QUALIFIED_NUMERIC_REFERENCE = re.compile(r"(?P<base>\d+(?:[ .-]+\d+)*)\s*/\s*[A-Z]{1,4}")
+
+
 def normalize_reference(value: object) -> str:
     """Normalize only for comparison; the extracted source value remains untouched."""
     text = unicodedata.normalize("NFKC", str(value or "")).upper().strip()
@@ -71,9 +74,7 @@ def normalize_reference(value: object) -> str:
     # Some suppliers print grouped notation (``8-703-406-153-0``) or append
     # a short source qualifier (``7733701936/LM``). Compact only these tightly
     # constrained forms; the line still keeps the original extracted value.
-    qualified = re.fullmatch(
-        r"(?P<base>\d+(?:[ .-]+\d+)*)\s*/\s*[A-Z]{1,4}", text
-    )
+    qualified = _QUALIFIED_NUMERIC_REFERENCE.fullmatch(text)
     if qualified:
         text = qualified.group("base")
     if re.fullmatch(r"\d+(?:[ .-]+\d+)+", text):
@@ -917,7 +918,7 @@ def line_material_pattern_summary(lines, config: dict | None = None) -> dict:
 
 
 def enrich_supplier_material_roles(lines, config: dict | None = None) -> int:
-    """Type existing references and separate configured source prefixes safely."""
+    """Type existing references and separate source prefixes and qualifiers."""
     layout = (config or {}).get("layout", {})
     if not layout.get("material_reference_role_enrichment", True):
         return 0
@@ -928,11 +929,25 @@ def enrich_supplier_material_roles(lines, config: dict | None = None) -> int:
     discovered_prefixes = _discover_source_prefixes(lines, profile, config)
     changed = 0
     for line in lines or []:
+        existing_supplier = getattr(line, "supplier_material_number", None)
+        source = existing_supplier or getattr(line, "material_number", None)
+        if source and _QUALIFIED_NUMERIC_REFERENCE.fullmatch(
+            unicodedata.normalize("NFKC", str(source)).upper().strip()
+        ):
+            match = score_material_reference(source, profile, min_score=threshold)
+            if match.supported and re.fullmatch(r"\d{7,13}", match.normalized):
+                line.material_reference_source_value = str(source)
+                line.supplier_material_number = match.normalized
+                for field in ("material_number", "article_number", "product_code"):
+                    value = getattr(line, field, None)
+                    if value and normalize_reference(value) == match.normalized:
+                        setattr(line, field, match.normalized)
+                changed += 1
+                continue
         if not str(getattr(line, "description", "") or "").strip():
             continue
         if not any(getattr(line, field, None) is not None for field in ("quantity", "unit_price", "line_total")):
             continue
-        existing_supplier = getattr(line, "supplier_material_number", None)
         if existing_supplier:
             resolved = resolve_material_reference(
                 existing_supplier,

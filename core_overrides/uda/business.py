@@ -2010,11 +2010,18 @@ def _dual_reference_discount_rows_v5202(pages, config: dict, default_currency="E
     if not cfg.get("dual_reference_discount_rows_v5202", True):
         return [], []
     money = r"(?:\d{1,3}(?:[. ]\d{3})+|\d+),\d{2}"
-    row_pattern = re.compile(
+    repeated_reference_pattern = re.compile(
         rf"^(?P<customer>[A-Z][A-Z0-9]{{4,15}})\s+(?P<ref>\d{{10,11}})\s+"
         rf"(?P<description>.+?)(?:\s+(?P=ref))?\s+(?P<qty>{money})\s*UN\s+"
         rf"(?P<delivered>{money})\s+(?P<price>{money})\s+"
-        rf"(?P<discount>\d{{1,2}}(?:,\d+)?(?:\+\d{{1,2}}(?:,\d+)?)?)\s*$",
+        rf"(?P<discount>\d{{1,2}}(?:,\d+)?(?:\+\d{{1,2}}(?:,\d+)?)*)\s*$",
+        re.I,
+    )
+    explicit_reference_pattern = re.compile(
+        rf"^(?P<customer>[A-Z][A-Z0-9]{{4,15}})\s+(?P<description>.+?)\s*"
+        rf"(?<!\d)(?P<ref>\d{{10,11}})\s+(?P<qty>{money})\s*UN\s+"
+        rf"(?:(?P<delivered>{money})\s+)?{money}\s+(?P<price>{money})\s+"
+        rf"(?P<discount>\d{{1,2}}(?:,\d+)?(?:\+\d{{1,2}}(?:,\d+)?)*)\s*$",
         re.I,
     )
     charge_pattern = re.compile(
@@ -2030,10 +2037,14 @@ def _dual_reference_discount_rows_v5202(pages, config: dict, default_currency="E
         if not ("v/ reference" in header and "qte" in header
                 and "p.u.ht" in header and "remise" in header):
             continue
+        has_remaining_column = bool(re.search(r"\bqte\.?\s+rest\b", header))
         last_line = None
         for source_row in text.splitlines():
             raw = " ".join(source_row.split())
-            found = row_pattern.match(raw)
+            found = (
+                explicit_reference_pattern.fullmatch(raw)
+                if has_remaining_column else repeated_reference_pattern.fullmatch(raw)
+            )
             if found:
                 quantity = _parse_native_decimal(found.group("qty"))
                 gross_price = _parse_native_decimal(found.group("price"))
@@ -2047,12 +2058,15 @@ def _dual_reference_discount_rows_v5202(pages, config: dict, default_currency="E
                     factor *= 1 - part / 100
                 net_price = round(gross_price * factor, 6)
                 amount = round(quantity * net_price, 2)
+                description = found.group("description")
+                if has_remaining_column:
+                    description = re.sub(rf"^{found.group('ref')}\s+", "", description)
                 line = LineItem(
                     line_number=str(len(lines) + 1),
                     customer_material_number=found.group("customer"),
                     material_number=found.group("ref"), article_number=found.group("ref"),
                     supplier_material_number=found.group("ref"),
-                    description=found.group("description"),
+                    description=description,
                     quantity=quantity, ordered_quantity=quantity,
                     delivered_quantity=_parse_native_decimal(found.group("delivered")),
                     uom="UN", unit_price=gross_price, gross_unit_price=gross_price,
@@ -2070,6 +2084,11 @@ def _dual_reference_discount_rows_v5202(pages, config: dict, default_currency="E
                 lines.append(line)
                 last_line = line
                 continue
+            if has_remaining_column and last_line and re.match(
+                r"(?i)^(?:compos[eé] (?:de|par)\s*:|article compos[eé] par\s*:|"
+                r"\d[- ]\d{3}[- ]\d{3}[- ]\d{3}\s+)", raw,
+            ):
+                last_line.notes.append(raw)
             fee = charge_pattern.match(raw)
             if fee and last_line is not None:
                 quantity = _parse_native_decimal(fee.group("qty"))
@@ -2089,6 +2108,163 @@ def _dual_reference_discount_rows_v5202(pages, config: dict, default_currency="E
                                       extraction_method="dual_reference_discount_fee_v5202"),
                 ))
     return lines, charges
+
+
+def _repair_dual_reference_piece_table(po, pages, currency):
+    """Recover the gross price, unit and continuation text from a piece table."""
+    from po_ocr.extract import all_rows
+    from po_ocr.normalize import normalize_unit
+
+    money = r"\d+(?:[. ]\d{3})*,\d{2}"
+    item = re.compile(
+        rf"^(?P<internal>[A-Z]+\d+)\s+(?P<reference>\d{{8,13}})\s+"
+        rf"\d+,\d+\s+(?P<unit>PIEC\w*|PCE)\s+(?P<gross>{money})\s*€\s+"
+        rf"(?:PIEC\w*|PCE)\s+{money}\s+{money}\s+(?P<tax_code>\d)$", re.I,
+    )
+    count = 0
+    for page in pages:
+        rows = all_rows([page], y_factor=0.36)
+        header = next((i for i, row in enumerate(rows) if re.search(
+            r"\barticle\s+designation\s+quantite\s+u\.?c\.?\s*p\.?\s*unit\.?\s+"
+            r"u\.?a\.?\s+pu\s+net\s+montant\s+ht\s+t$", _fold(row.text)
+        )), None)
+        if header is None:
+            continue
+        prior_count = count
+        for index, row in enumerate(rows[header + 1:], header + 1):
+            match = item.fullmatch(row.text.strip())
+            if not match:
+                continue
+            internal, reference = match.group("internal", "reference")
+            records = [line for line in po.lines if line.page == page.page and (
+                line.material_number in {internal, reference}
+                or line.customer_material_number in {internal, reference}
+            )]
+            if len(records) != 1:
+                continue
+            line = records[0]
+            description = []
+            source = [row.text]
+            discount = None
+            for continuation in rows[index + 1:]:
+                if item.fullmatch(continuation.text.strip()) or re.search(
+                    r"^\s*(?:frais de livraison|[*>]|mode de reglement)", _fold(continuation.text)
+                ):
+                    break
+                fragment, separator, rate = continuation.text.partition("%")
+                if separator:
+                    discount = _parse_native_decimal(rate.strip())
+                if fragment.strip():
+                    description.append(fragment.strip())
+                source.append(continuation.text)
+            if description:
+                line.description = " ".join(description)
+            line.material_number = line.article_number = line.supplier_material_number = reference
+            line.customer_material_number = internal
+            line.uom = normalize_unit(match.group("unit"))
+            line.unit_price = line.gross_unit_price = _parse_native_decimal(match.group("gross"))
+            if discount is not None:
+                line.discount_percent = discount
+            line.raw_text = " | ".join(source)
+            line.bbox = row.bbox
+            line.warnings.append("reference_roles_inferred_from_paired_article_codes")
+            count += 1
+
+        if count == prior_count:
+            continue
+        tax_codes = {
+            found.group("tax_code")
+            for candidate in rows[header + 1:]
+            if (found := item.fullmatch(candidate.text.strip()))
+        }
+        for row in rows[header + 1:]:
+            freight = re.fullmatch(rf"Frais de livraison\s+({money})\s*(\d)", row.text.strip(), re.I)
+            if freight and freight.group(2) in tax_codes:
+                amount = _parse_native_decimal(freight.group(1))
+                for charge in po.additional_charges:
+                    if charge.page == page.page and _fold(charge.description) == "frais de livraison":
+                        charge.amount = amount
+                        charge.code = None
+            if re.match(r"^taux\s+tva\b", _fold(row.text)):
+                values = re.fullmatch(rf"Taux TVA\s+{money}\s+({money})\s+(?:EUR|€)", row.text.strip(), re.I)
+                if values and currency == "EUR":
+                    po.totals.total_gross = _parse_native_decimal(values.group(1))
+                    po.totals.total_after_tax = po.totals.total_gross
+    return count
+
+
+def _repair_net_line_table_summary(po, pages):
+    """Reject footer noise on ERP tables that print net amounts per article."""
+    table = re.compile(
+        r"\bdesignation\s+quantites\s+delai\s+montant\s+code\s+"
+        r"reference fournisseur\s+sem\s*/\s*ann\s+p\.?u\s+net\s+h\.?t\.?"
+    )
+    text = "\n".join(page.text or "" for page in pages)
+    if not table.search(_fold(text)):
+        return
+    totals = po.totals
+    if totals.total_net is None and totals.total_gross is None and not po.taxes and not re.search(
+        r"(?im)^\s*(?:(?:total|montant|valeur|mt\.?)\s+(?:de\s+)?)?"
+        r"(?:tva|vat)\s*[:=]?\s*(?:\n\s*)?\d+[,.]\d{2}\b",
+        text,
+    ):
+        totals.total_vat = totals.total_tax = None
+    contact = re.search(
+        r"(?im)^.*\bT[ée]l\s*:\s*(\d{10})\s*\n[^\n]*\bFax\s*:\s*(\d{10})\s*$",
+        text,
+    )
+    if contact and po.supplier.phone and re.sub(r"\D", "", po.supplier.phone) == contact.group(1):
+        po.supplier.fax = po.supplier.contact.fax = contact.group(2)
+
+
+def _repair_dual_reference_order_parties(po, pages):
+    """Resolve an issuer footer and its separately boxed supplier registration."""
+    from po_ocr.models import Address
+
+    if not pages:
+        return
+    text = pages[0].text or ""
+    folded = _fold(text)
+    if not all(label in folded for label in ("notre bon de commande", "n/ refer", "v/ reference", "qte. rest")):
+        return
+    header = text.splitlines()
+    supplier = next((match for line in header if (match := re.match(
+        r"(?i)^Originale?\s+Page\s+\d+\s+(?P<name>.+)$", line.strip()
+    ))), None)
+    issuer = next((match for line in header if (match := re.search(
+        r"\b(?P<name>[A-Z][A-Z0-9 &.]{2,35}?)\s*-\s*(?=[A-Z][a-z])", line
+    )) and "licen" in _fold(line) and re.search(
+        r"@(?:[\w-]+\.)?" + re.escape(_fold(match.group("name")).split()[0]) + r"\.", text, re.I
+    )), None)
+    if not supplier or not issuer:
+        return
+    supplier_name = supplier.group("name").strip()
+    issuer_name = issuer.group("name").strip()
+    if _fold(supplier_name) == _fold(issuer_name):
+        return
+    po.buyer.name = po.buyer.legal_name = issuer_name
+    po.supplier.name = po.supplier.legal_name = supplier_name
+    masthead = next((match for line in header[:4] if (match := re.fullmatch(
+        r"(?P<street>\d+[^|]+)\|\s*(?P<postal>\d{5})\s+(?P<city>[^|]+)", line.strip()
+    ))), None)
+    if masthead:
+        street, postal, city = (value.strip() for value in masthead.groups())
+        po.buyer.address = Address(line1=street, postal_code=postal, city=city,
+                                   raw_lines=[street, f"{postal} {city}"])
+    if re.search(r"(?im)^Entrep[oô]t[ \t]*:[ \t]*$", text) and _fold(po.ship_to.name).rstrip(" :") == "entrepot":
+        po.ship_to.name = po.ship_to.legal_name = po.ship_to.department = None
+    registration = re.search(r"(?i)\bSiret:\s*(\d{14})\b", text)
+    vats = list(re.finditer(r"(?i)\bTVA:\s*(FR[A-Z0-9]{2}\d{9})\b", text))
+    if registration and len(vats) == 2:
+        number = registration.group(1)
+        issuer_vat, supplier_vat = (vat.group(1).upper() for vat in vats)
+        if vats[0].start() < registration.start() < vats[1].start():
+            if supplier_vat[-9:] == number[:9] and issuer_vat[-9:] != number[:9]:
+                po.buyer.vat_number = issuer_vat
+                if re.sub(r"\D", "", po.buyer.company_registration_number or "") == number:
+                    po.buyer.company_registration_number = None
+                po.supplier.vat_number = supplier_vat
+                po.supplier.company_registration_number = number
 
 
 def _unit_before_quantity_discount_rows_v5203(pages, config: dict, default_currency="EUR"):
@@ -2814,7 +2990,12 @@ def _semantic_text_table_items_v68(pages, config: dict, default_currency="EUR"):
                                 for token in re.findall(r"[A-Za-z0-9._/-]+", detail.group("middle") or "")
                             ) if candidate and candidate != internal
                         ]
-                        supplier = description_reference or (
+                        # Some native rows interleave a derogation label into
+                        # the adjacent supplier-reference column.
+                        explicit_supplier = re.search(
+                            r"\bDEROG\s+(\d{10,11})\s+(?=[A-Z]+-\d)", detail.group("middle") or "", re.I
+                        )
+                        supplier = (explicit_supplier.group(1) if explicit_supplier else description_reference) or (
                             max(middle_candidates, key=lambda value:(10 <= len(value) <= 11, sum(ch.isdigit() for ch in value), len(value)))
                             if middle_candidates else None
                         )
@@ -2842,7 +3023,8 @@ def _semantic_text_table_items_v68(pages, config: dict, default_currency="EUR"):
                         )
                         items.append(item)
                         last_product = item
-                        awaiting_supplier = item
+                        if not explicit_supplier:
+                            awaiting_supplier = item
                 pending = None
                 continue
 
@@ -3711,6 +3893,10 @@ def _dual_reference_stacked_native_table_items_v67(table, default_currency: str 
         "reference", "referencearticle", "article", "code", "material",
         "notrereference", "notrerfrence", "ourreference",
     })
+    internal_col = col(lambda h, c: c in {"ninterne", "nointerne", "numerointerne"})
+    article_col = col(lambda h, c: c in {"refarticle", "referencearticle"})
+    if supplier_col is None and internal_col is not None and article_col is not None:
+        customer_col, supplier_col = internal_col, article_col
     desc_col = col(lambda h, c: "designation" in c or "dsignation" in c or "description" in c or "libelle" in c)
     qty_col = col(lambda h, c: "quantite" in c or c in {"qty", "quantity", "qte", "qt"})
     uom_col = col(lambda h, c: c in {"ua", "uom", "unite", "unit"})
@@ -5008,6 +5194,7 @@ def _explicit_charge_kind_v62(text: str | None) -> str | None:
         or re.search(r"\b(?:shipping|freight)(?:\s+(?:charge|cost|fee))?\b", low)
         or re.fullmatch(r"(?:port|transport|livraison|expedition)(?:\s+ht)?", low)
         or re.search(r"\bportstd\b", low)
+        or re.search(r"\btransportpd\b", low)
         or re.search(r"(?<![a-z0-9])port\s*/\s*achats?\b", low)
     ):
         return "shipping"
@@ -9204,6 +9391,30 @@ def _sanitize_party_addresses_v48(po, config:dict):
     return po
 
 
+def _supplier_code_from_order_header(pages) -> str | None:
+    """Read the supplier code between the date and order-number columns."""
+    if not pages:
+        return None
+    page = pages[0]
+    rows = all_rows([page], y_factor=0.50)
+    for index, row in enumerate(rows[:-1]):
+        if _row_center_safe(row) > page.height * 0.4:
+            break
+        if not re.match(r"^date\s+fournisseur\s+n[°ºo.]?\s+commande\b", _fold(row.text)):
+            continue
+        for candidate in rows[index + 1:index + 4]:
+            if _row_center_safe(candidate) - _row_center_safe(row) > page.height * 0.06:
+                break
+            found = re.match(
+                r"^\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\s+"
+                r"(?P<code>[A-Z0-9][A-Z0-9._/-]{1,19})\s+(?=[A-Z0-9]*\d)",
+                candidate.text, re.I,
+            )
+            if found:
+                return found.group("code")
+    return None
+
+
 def _normalize_labeled_party_code_v5166(value: str | None) -> str | None:
     """Repair OCR-confusable digits only in an explicitly labelled party code."""
     import re
@@ -9669,6 +9880,9 @@ def enhance_purchase_order_with_native_structure(po, tables, pages, config: dict
     po, parser_diag["recovered_page_charges"] = _merge_explicit_page_charges_v63(
         po, pages, config
     )
+    parser_diag["dual_reference_piece_repairs"] = _repair_dual_reference_piece_table(
+        po, pages, default_currency
+    )
     recover_material_references_from_descriptions(po.lines, config)
     parser_diag["description_reference_recoveries"] = sum(
         any(warning in line.warnings for warning in (
@@ -9764,7 +9978,9 @@ def enhance_purchase_order_with_native_structure(po, tables, pages, config: dict
         _reconcile_explicit_eco_tax_total_v5176(po, pages, config)
     )
     po = _sanitize_internal_reference_v47(po)
-    po.supplier.code = _normalize_labeled_party_code_v5166(po.supplier.code)
+    po.supplier.code = _normalize_labeled_party_code_v5166(
+        _supplier_code_from_order_header(pages) or po.supplier.code
+    )
     po = _sanitize_party_addresses_v48(po, config)
     po, parser_diag["account_label_buyer_repairs"] = (
         _clear_account_label_mistaken_for_buyer_v5202(po)
@@ -9777,6 +9993,8 @@ def enhance_purchase_order_with_native_structure(po, tables, pages, config: dict
             po, config.get("_document_pages") or pages
         )
     )
+    _repair_dual_reference_order_parties(po, pages)
+    _repair_net_line_table_summary(po, pages)
     # Refresh normalized address-role records after structural party corrections.
     po.business_addresses = build_business_addresses(po, pages, config)
     # Re-run validation/confidence after structural corrections.

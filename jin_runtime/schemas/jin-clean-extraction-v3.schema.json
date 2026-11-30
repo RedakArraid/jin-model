@@ -235,6 +235,7 @@
         "line_number": {},
         "references": {"type": "object"},
         "description": {"type": "string"},
+        "notes": {"type": "array", "items": {"type": "string"}},
         "product_family": {"type": "string"},
         "quantity": {"type": "number"},
         "unit": {"type": "string"},

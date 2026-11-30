@@ -212,6 +212,24 @@ def test_role_enrichment_preserves_prefixed_source_and_types_canonical_reference
     assert supplier_only.material_reference_source_prefix == "EL"
 
 
+def test_supplier_article_qualifier_is_preserved_only_as_source_evidence():
+    line = _line("8719999999/GE")
+    line.article_number = line.supplier_material_number = line.material_number
+    line.customer_material_number = "INT/99"
+    assert enrich_supplier_material_roles([line], {}) == 1
+    assert line.material_number == line.article_number == line.supplier_material_number == "8719999999"
+    assert line.material_reference_source_value == "8719999999/GE"
+    assert line.customer_material_number == "INT/99"
+    assert enrich_supplier_material_roles([line], {}) == 0
+
+
+def test_supplier_article_enrichment_does_not_strip_numeric_slash_components():
+    line = _line("8719999999/48")
+    line.supplier_material_number = line.material_number
+    assert enrich_supplier_material_roles([line], {}) == 0
+    assert line.supplier_material_number == "8719999999/48"
+
+
 def test_pattern_summary_reports_prefixed_support_for_auditing():
     summary = line_material_pattern_summary([_line("EL 8719999999")], {})
     assert summary["supported_lines"] == 1

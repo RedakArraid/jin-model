@@ -4,15 +4,95 @@ from po_ocr.address_intelligence import parse_address
 from po_ocr.address_roles import _find_evidence, build_business_addresses
 from po_ocr.config import load_config
 from po_ocr.extract import all_rows, extract_totals
-from po_ocr.models import Address, Party
+from po_ocr.models import AdditionalCharge, Address, LineItem, Party
 from uda.business import (
+    _dual_reference_discount_rows_v5202,
     _extract_geometry_table_items_v46,
     _merge_explicit_page_charges_v63,
+    _native_table_line_items_and_charges,
+    _repair_dual_reference_piece_table,
     _semantic_text_table_items_v68,
+    _supplier_code_from_order_header,
 )
+from uda.models import SourceRef, UniversalTable
 from jin_runtime.order_numbers import _explicit_geometry_prefix_is_compatible
 
 from test_order_table_header_cells import order, page
+
+
+def test_native_article_and_internal_columns_keep_the_freight_separate():
+    headers = ["Réf. article", "N° interne", "Nombre", "Désignation", "Quantité", "Prix HT", "Montant HT"]
+    table = UniversalTable(id="articles", source=SourceRef(page=1), confidence=0.98, headers=headers, data=[
+        headers,
+        ["1234567890/GE\nTRANSPORTPD", "7654321\n1234567", "1 UNI\n1 UNI",
+         "Commandé par le dépôt : ABC\nPour Cmde 1 234 567\nGICLEUR POUR BRULEUR\nTRANSPORT PIECES",
+         "1,000UNI\n1,000UNI", "148,20\n20,00", "148,20\n20,00"],
+    ])
+    lines, charges = _native_table_line_items_and_charges([table])
+    assert len(lines) == len(charges) == 1
+    assert lines[0].supplier_material_number == "1234567890/GE"
+    assert lines[0].customer_material_number == "7654321"
+    assert lines[0].description == "GICLEUR POUR BRULEUR"
+    assert lines[0].uom == "UNI"
+    assert (charges[0].charge_type, charges[0].code, charges[0].amount) == ("shipping", "TRANSPORTPD", 20)
+
+
+def test_order_header_reads_the_supplier_code_from_the_value_row():
+    source = page([
+        (160, [("Date", 20, 60), ("Fournisseur", 120, 170), ("N° Commande", 200, 260)]),
+        (180, [("03/12/2026", 20, 65), ("562", 127, 151), ("123 456", 202, 260)]),
+    ])
+    assert _supplier_code_from_order_header([source]) == "562"
+
+
+def test_explicit_vendor_column_wins_over_the_reference_inside_the_description():
+    source = page([])
+    source.text = (
+        "N/ Référ. Designation V/ Référence Qte. Com. Qte. Liv. Qte. Rest. P.U.HT Remise\n"
+        "ABC12345 1234567890 Kit intérieur 2345678901 2,00UN 2,00 1.000,00 55+5+3\n"
+        "Composé de :\n2 345 678 900 Unité intérieure\n"
+        "ABC12346 Module extérieur 2345678902 1,00UN 1,00 100,00 50\n"
+    )
+    lines, charges = _dual_reference_discount_rows_v5202([source], {})
+    assert not charges
+    assert [line.supplier_material_number for line in lines] == ["2345678901", "2345678902"]
+    assert lines[0].customer_material_number == "ABC12345"
+    assert lines[0].delivered_quantity is None
+    assert lines[0].line_net_amount == 829.35
+    assert lines[0].notes == ["Composé de :", "2 345 678 900 Unité intérieure"]
+
+
+def test_derogation_label_between_columns_does_not_hide_the_supplier_reference():
+    source = page([])
+    source.text = (
+        "DESIGNATION QUANTITES DELAI MONTANT\n"
+        "CODE REFERENCE FOURNISSEUR Sem/Ann P.U NET H.T.\n"
+        "POMPE CHALEUR 1,00 49/26\n"
+        "1234567 DEROG 8765432100 BES-301026-1044 PIECE 2.746,00 2.746,00\n"
+        "A765432100\n"
+    )
+    lines, _ = _semantic_text_table_items_v68([source], {})
+    assert len(lines) == 1
+    assert lines[0].supplier_material_number == "8765432100"
+
+
+def test_piece_table_keeps_gross_price_description_and_freight_without_tax_code():
+    source = page([
+        (100, [("Article Désignation Quantité U.C.P. unit. U.A. PU Net Montant HT T", 10, 560)]),
+        (120, [("C12345 8765432100 1,000 PIEC 50,00€ PIEC 25,00 25,00 6", 10, 560)]),
+        (140, [("MOTEUR DE REMPLACEMENT", 40, 180), ("% 50,00", 380, 430)]),
+        (160, [("Frais de livraison", 40, 120), ("20,006", 534, 560)]),
+        (780, [("Taux TVA 20,00", 170, 235), ("54,00 EUR", 491, 540)]),
+    ])
+    result = order()
+    result.lines = [LineItem(page=1, material_number="C12345", quantity=1, net_unit_price=25, line_total=25)]
+    result.additional_charges = [AdditionalCharge(page=1, description="Frais de livraison", amount=20.006)]
+    assert _repair_dual_reference_piece_table(result, [source], "EUR") == 1
+    line = result.lines[0]
+    assert (line.description, line.uom) == ("MOTEUR DE REMPLACEMENT", "PIEC")
+    assert (line.gross_unit_price, line.net_unit_price, line.discount_percent) == (50, 25, 50)
+    assert result.additional_charges[0].amount == 20
+    assert result.totals.total_gross == 54
 
 
 def test_scanned_quantity_plural_and_border_glyph_recover_one_product():

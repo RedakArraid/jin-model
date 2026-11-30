@@ -5,6 +5,24 @@ from jin_runtime.generic_document_fields import enrich_generic_document_fields
 
 
 class GenericDocumentFieldsTests(unittest.TestCase):
+    def test_ordering_depot_and_linked_order_keep_their_own_fields(self):
+        payload = {
+            "document": {"primary_document_type": "purchase_order"},
+            "pages": [{"page": 1, "text": (
+                "ACME - SIRET : 775 708 373 00011\n"
+                "Commandé par le dépôt : ABC / 01 23 45 67 89\nPour Cmde 1 234 567"
+            )}],
+            "business_extractions": {"purchase_order": {
+                "purchase_order": {"number": {"value": "234 567"}},
+                "buyer": {"name": "ACME"}, "ship_to": {"name": "ACME"},
+            }},
+        }
+        clean = build_clean_output(enrich_generic_document_fields(payload))
+        self.assertEqual(clean["order"]["customer_order_number"]["value"], "234 567")
+        self.assertEqual(clean["document"]["references"]["referenced_order_number"]["value"], "1 234 567")
+        self.assertEqual(clean["order"]["customer_agency_code"]["value"], "ABC")
+        self.assertEqual(clean["order"]["parties"]["buyer"]["siret"], "77570837300011")
+
     def test_own_and_your_cee_labels_override_purchase_order_buyer_prior(self):
         payload = {
             "document": {"primary_document_type": "purchase_order"},

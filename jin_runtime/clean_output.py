@@ -898,7 +898,7 @@ def _source_labeled_contact(
         if boundary and boundary.start() > 0:
             raw = raw[:boundary.start()].strip()
     boundary = re.search(
-        r"\s+-\s+(?=(?:\+?\d|[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}))",
+        r"\s+-\s+(?=(?:\+?\d|(?:E[ -]?)?MAIL\s*:|[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}))",
         raw,
         flags=re.I,
     )
@@ -1782,6 +1782,11 @@ def _sync_address_value_contract(address: dict[str, Any]) -> dict[str, Any]:
     lines = [str(line) for line in address.get("formatted_lines") or [] if str(line).strip()]
     normalized_value = "\n".join(lines) if lines else address.get("formatted")
     source_value = address.get("source_formatted") or normalized_value
+    if source_value and normalized_value and re.search(
+        r"\bB\.?\s*P\.?\s*\d+\s+(?:VIREMENTS?|CHEQUE|PAIEMENT|REGLEMENT)\b",
+        source_value, re.I,
+    ):
+        source_value = address.get("formatted") or normalized_value
     if normalized_value:
         address["normalized_value"] = normalized_value
     else:
@@ -2298,6 +2303,7 @@ def _line(source: dict[str, Any]) -> dict[str, Any]:
     return _compact({
         "line_number": source.get("line_number"), "references": refs,
         "description": description,
+        "notes": source.get("notes") if "sequential_discount_derived_from_printed_rates" in (source.get("warnings") or []) else None,
         "product_family": source.get("product_family") or source.get("category"),
         "quantity": _first(source.get("quantity"), source.get("ordered_quantity")),
         "unit": source.get("uom"),
@@ -2330,7 +2336,10 @@ def _line(source: dict[str, Any]) -> dict[str, Any]:
         "reference_confidence": source.get("material_reference_confidence"),
         "reference_status": source.get("material_reference_status"),
         "warnings": source.get("warnings"),
-        "evidence": {"page": source.get("page"), "bbox": source.get("bbox")},
+        "evidence": {
+            "page": source.get("page"), "bbox": source.get("bbox"),
+            "source_material_reference": source.get("material_reference_source_value"),
+        },
     })
 
 
@@ -2468,7 +2477,8 @@ def build_clean_output(payload: dict[str, Any], source_filename: str | None = No
                 "subtotal", "total_discount", "total_surcharge", "total_freight", "total_shipping",
                 "total_net", "total_before_tax", "total_vat", "total_tax", "total_gross",
                 "grand_total", "amount_due", "currency",
-            )},
+            )} | ({"calculated_document_net": totals.get("calculated_document_net")}
+                  if totals.get("total_net") is None else {}),
             "commercial_terms": po.get("commercial"), "logistics": po.get("logistics"),
             "tax_identifiers": po.get("tax_identifiers"),
         } if po else None,

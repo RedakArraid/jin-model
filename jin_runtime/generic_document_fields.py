@@ -53,6 +53,16 @@ _CANCELLATION_REFERENCED_ORDER_RE = re.compile(
     r"(?P<value>[A-Z0-9][A-Z0-9._/-]{3,39})\b",
     re.I,
 )
+_LINKED_ORDER_RE = re.compile(
+    r"^POUR\s+(?:LA\s+)?(?:CMDE|COMMANDE)\s*[:#-]?\s*"
+    r"(?P<value>\d{1,3}(?:\s+\d{3}){1,5}|[A-Z0-9][A-Z0-9._/-]{3,39})\s*$",
+    re.I,
+)
+_ORDERING_DEPOT_RE = re.compile(
+    r"^COMMAND[ÉE]\s+PAR\s+LE\s+D[ÉE]P[ÔO]T\s*:\s*"
+    r"(?P<value>[A-Z][A-Z0-9-]{1,19})(?=\s*(?:/|$))",
+    re.I,
+)
 
 
 def _fold(value: Any) -> str:
@@ -263,6 +273,16 @@ def _reconcile_registration_role(
     if is_purchase_order and possessive:
         explicit_role = "buyer" if possessive.group(1) == "N" else "supplier"
         candidates.append((0.999, 4, explicit_role, explicit_role, "explicit_possessive_tax_label_v1"))
+    supplier = purchase_order.get("supplier") or {}
+    supplier_registration = re.sub(r"\D", "", str(supplier.get("company_registration_number") or ""))
+    supplier_vat = re.sub(r"[^A-Z0-9]", "", str(supplier.get("vat_number") or "").upper())
+    if (
+        is_purchase_order and _valid_french_vat(supplier_vat)
+        and supplier_registration == registration.get("registration_number")
+        and supplier_vat[-9:] == registration.get("siren")
+        and identity_scores["supplier"] >= 0.97 and identity_scores["buyer"] < 0.97
+    ):
+        candidates.append((0.995, 3, "supplier", "supplier", "matched_supplier_registration_and_vat_v1"))
     if role in {"buyer", "supplier"}:
         method = str(assignment.get("method") or "explicit_role_context_v1")
         score = float(registration.get("role_confidence") or 0.0)
@@ -303,7 +323,7 @@ def _reconcile_registration_role(
                 # issuing the purchase order. Supplier identity alone is kept
                 # as supporting evidence but must not overrule that prior.
                 score = min(score, 0.89)
-            priority = 3 if business_role == "buyer" else 2
+            priority = {"buyer": 4, "bill_to": 3, "ship_to": 3, "supplier": 2}[party_role]
             candidates.append((score, priority, business_role, party_role, "party_name_context_match_v1"))
 
     if is_purchase_order:
@@ -361,6 +381,7 @@ def enrich_generic_document_fields(payload: dict[str, Any]) -> dict[str, Any]:
     customer_order: dict[str, Any] | None = None
     request_for_quotation: dict[str, Any] | None = None
     referenced_order: dict[str, Any] | None = None
+    ordering_depots: dict[str, dict[str, Any]] = {}
     document = payload.get("document") or {}
     document_type = (
         document.get("primary_document_type")
@@ -489,10 +510,17 @@ def enrich_generic_document_fields(payload: dict[str, Any]) -> dict[str, Any]:
                             "extraction_method": "explicit_request_for_quotation_reference_v1",
                         },
                     }
-            if referenced_order is None and document_type not in {
-                "purchase_order", "purchase_order_with_terms", "purchase_order_bundle"
-            }:
-                match = _REFERENCED_ORDER_RE.search(line)
+            if is_purchase_order and (depot := _ORDERING_DEPOT_RE.match(line)):
+                code = depot.group("value").upper()
+                ordering_depots.setdefault(code, {
+                    "value": code,
+                    "raw_value": depot.group("value"),
+                    "validation_status": "SOURCE_SUPPORTED",
+                    "evidence": {"page": page_number, "source_text": line,
+                                 "extraction_method": "explicit_ordering_depot"},
+                })
+            if referenced_order is None:
+                match = _LINKED_ORDER_RE.fullmatch(line) if is_purchase_order else _REFERENCED_ORDER_RE.search(line)
                 if match is None and document_type == "order_cancellation":
                     match = _CANCELLATION_REFERENCED_ORDER_RE.search(line)
                 if match:
@@ -511,6 +539,9 @@ def enrich_generic_document_fields(payload: dict[str, Any]) -> dict[str, Any]:
                                 "extraction_method": "explicit_referenced_order_number_v1",
                             },
                         }
+
+    if len(ordering_depots) == 1 and purchase_order and not purchase_order.get("customer_agency_code"):
+        purchase_order["customer_agency_code"] = next(iter(ordering_depots.values()))
 
     # The core extractor can already have resolved an explicitly labelled
     # company registration even when the generic text stream split the label

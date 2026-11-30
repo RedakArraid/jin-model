@@ -65,9 +65,10 @@ def validate(result: PurchaseOrderResult, cfg: dict) -> PurchaseOrderResult:
     checked_line_amounts = 0
     if cfg.get("quantity_price_check", True):
         for i, line in enumerate(result.lines):
-            if line.quantity is not None and line.unit_price is not None and line.line_total is not None:
+            price = line.net_unit_price if line.net_unit_price is not None else line.unit_price
+            if line.quantity is not None and price is not None and line.line_total is not None:
                 checked_line_amounts += 1
-                expected = line.quantity * line.unit_price
+                expected = line.quantity * price
                 if _close(expected, line.line_total, abs_tol, rel_tol):
                     valid_line_amounts += 1
                     line.validation_status = "VALID"

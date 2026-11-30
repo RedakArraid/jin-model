@@ -1267,6 +1267,7 @@ function render(r) {
     ['TVA',              money(tot.total_vat       ?? tot.total_tax,      cur)],
     ['Total avant TVA',  money(tot.total_before_tax,                      cur)],
     ['Total HT',         money(tot.total_net,                             cur)],
+    ['HT calculé d’après les lignes', tot.total_net == null ? money(tot.calculated_document_net, cur) : null],
     ['Net à payer',      money(tot.amount_due ?? tot.grand_total ?? tot.total_gross, cur)],
   ]);
   toggleSection('secTotals', totEl.children.length > 0);

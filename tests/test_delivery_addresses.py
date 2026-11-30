@@ -1277,3 +1277,26 @@ class DeliveryAddressTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+def test_explicit_reminder_with_different_postcode_makes_delivery_ambiguous():
+    from jin_runtime.clean_output import build_clean_output
+    from jin_runtime.delivery_addresses import enrich_delivery_addresses
+    from jin_runtime.extraction_gate import apply_extraction_gate
+
+    payload = {
+        "document": {"primary_document_type": "purchase_order"},
+        "pages": [{"page": 1, "text": (
+            "CLIENT / SITE 7A RUE DU TEST\n"
+            "> NOUS VOUS RAPPELONS QUE L'ADRESSE DE LIVRAISON EST :\n"
+            "CLIENT - 76 RUE DU PORT 59000 LILLE"
+        )}],
+        "business_extractions": {"purchase_order": {"business_addresses": [{
+            "address_id": "main", "role": "ship_to", "party_name": "CLIENT / SITE 7A",
+            "formatted_address": "RUE DU TEST, 59700 MARCQ-EN-BAROEUL",
+            "address": {"postal_code": "59700", "city": "MARCQ-EN-BAROEUL", "street": "RUE DU TEST"},
+        }]}},
+    }
+    clean = build_clean_output(apply_extraction_gate(enrich_delivery_addresses(payload)))
+    ship_to = clean["order"]["addresses"]["ship_to"]
+    assert ship_to["status"] == "AMBIGUOUS"
+    assert {address["components"]["house_number"] for address in ship_to["alternatives"]} == {"7A", "76"}
+    assert "DELIVERY_ADDRESS_AMBIGUOUS" in {item["code"] for item in clean["quality"]["review_reasons"]}
