@@ -429,10 +429,14 @@ def parse_address(addr: Address, *, infer_country: bool = True) -> tuple[Address
             best_street = m
             street_source_line = line
             break
+    street_department = None
     if best_street:
         num = clean_text(best_street.group("num")) if best_street.group("num") else None
         stype = _canonical_street_type(best_street.group("type"))
         name = clean_text(best_street.group("name")).strip(" ,;-")
+        main_street, separator, department = name.rpartition(" - ")
+        if separator and re.fullmatch(r"service\s+(?:des\s+)?commandes", department, re.I):
+            name, street_department = main_street, department
         # Remove routing/zone/complement tokens accidentally carried after the street name.
         name = re.split(r"\b(?:BP|B\.?\s*P\.?|TSA|T\.?\s*S\.?\s*A\.?|CS|C\.?\s*S\.?|Z\.?\s*I\.?|Z\.?\s*A\.?\s*C\.?|Z\.?\s*A\.?\s*E\.?)\b", name, maxsplit=1, flags=re.I)[0].strip(" ,;-")
         out.house_number = num or out.house_number
@@ -473,7 +477,7 @@ def parse_address(addr: Address, *, infer_country: bool = True) -> tuple[Address
         out.po_box, out.tsa, out.cs, out.street, f"{out.postal_code or ''} {out.city or ''}".strip(),
         out.country, explicit_country_line, street_source_line, f"{out.city}, {out.postal_code}" if out.city and out.postal_code else None,
     ) if x}
-    complements: list[str] = []
+    complements: list[str] = [street_department] if street_department else []
     for line in lines:
         if postal_ocr_recovered and line == postal_ocr_source_line:
             # The raw OCR line remains in raw_lines, but must not be printed a

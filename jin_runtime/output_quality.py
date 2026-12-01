@@ -322,6 +322,13 @@ def _audit_totals(po: dict[str, Any], issues: list[dict[str, Any]]) -> None:
     net = first_money("total_before_tax", "total_net", "net", "subtotal")
     vat = first_money("total_vat", "vat", "total_tax")
     gross = first_money("amount_due", "grand_total", "total_gross", "gross")
+    gross_before_payment = first_money("total_gross", "gross", "grand_total")
+    if net is not None and net > 0 and vat is None and gross_before_payment is not None and gross_before_payment < net - 0.05:
+        _issue(
+            issues, "TOTAL_ARITHMETIC_MISMATCH", "warning", "purchase_order.totals",
+            "Gross total is below the positive net without a stated tax amount.",
+            net=net, gross=gross_before_payment,
+        )
     if net is not None and vat is not None and gross is not None:
         expected = net + vat
         tolerance = 0.05

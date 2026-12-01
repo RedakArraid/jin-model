@@ -11,6 +11,7 @@ from uda.business import (
     _merge_explicit_page_charges_v63,
     _native_table_line_items_and_charges,
     _repair_dual_reference_piece_table,
+    _sanitize_summary_totals_v46,
     _semantic_text_table_items_v68,
     _supplier_code_from_order_header,
 )
@@ -18,6 +19,20 @@ from uda.models import SourceRef, UniversalTable
 from jin_runtime.order_numbers import _explicit_geometry_prefix_is_compatible
 
 from test_order_table_header_cells import order, page
+
+
+def test_subtotal_before_shipping_is_not_a_gross_total():
+    source = page([
+        (350, [("TOTAL", 20, 90), ("165.30€", 510, 560)]),
+        (370, [("FRAIS DE PORT", 20, 130), ("20.00€", 510, 560)]),
+        (390, [("TOTAL H.T.", 20, 130), ("185.30€", 510, 560)]),
+    ])
+    result = order()
+    result.totals.grand_total = result.totals.amount_due = result.totals.total_gross = 165.30
+    result = _sanitize_summary_totals_v46(result, [source], {})
+    assert result.totals.subtotal == 165.30
+    assert result.totals.total_net == 185.30
+    assert result.totals.grand_total is result.totals.total_gross is result.totals.amount_due is None
 
 
 def test_native_article_and_internal_columns_keep_the_freight_separate():

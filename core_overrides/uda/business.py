@@ -1239,7 +1239,11 @@ def _extract_geometry_table_items_v46(pages, config: dict, default_currency: str
                 parent=None if kind=="shipping" else current
                 charge_description=" ".join(w.text for w in left).strip()
                 charges.append(AdditionalCharge(
-                    charge_type=kind, code=secondary if secondary and sec_x is not None and sec_x<ref_x else code,
+                    charge_type=kind, code=(
+                        None if kind == "shipping" and _fold(code) == "frais"
+                        and _fold(charge_description) in {"frais de port", "frais de livraison"}
+                        else secondary if secondary and sec_x is not None and sec_x < ref_x else code
+                    ),
                     description=(desc if secondary and sec_x is not None and sec_x<ref_x
                                  and any(ch.isdigit() for ch in code) else charge_description) or code,
                     parent_line_number=parent.line_number if parent else None,
@@ -3323,8 +3327,12 @@ def _sanitize_summary_totals_v46(po, pages, config: dict, default_currency: str=
         return po
     rows=all_rows(pages,y_factor=0.50)
     monetary=[]; weight=[]; volume=[]; packaging_counts=[]; explicit_grand=[]; shipping=[]
+    bare_totals = []
     for row in rows:
         text=row.text; low=_fold(text)
+        bare = re.fullmatch(r"total\s*[:.]?\s*(\d+(?:[. ]\d{3})*[,.]\d{2})\s*(?:eur|€)?", low)
+        if bare and (value := parse_number(bare.group(1))) is not None:
+            bare_totals.append((value, row))
         # Find numbers after strongly typed labels, not arbitrary numbers in legal prose.
         for pat in (r"TOTAL\s+(?:H\.?T\.?|NET\s+HT|HT\s+DU\s+BON)\s*[:.-]?\s*([0-9][0-9 .']*(?:[,.]\d+)?)",
                     r"MONTANT\s+H\.?T\.?\s*[:.-]?\s*([0-9][0-9 .']*(?:[,.]\d+)?)"):
@@ -3378,6 +3386,20 @@ def _sanitize_summary_totals_v46(po, pages, config: dict, default_currency: str=
                 cap=float(config.get("layout",{}).get("suspicious_total_ratio_cap",20.0))
                 if ratio>cap or ratio<0.10:
                     suspicious=True
+        if monetary and shipping:
+            net, net_row = monetary[-1]
+            subtotals = {
+                subtotal
+                for subtotal, subtotal_row in bare_totals
+                for fee, fee_row in shipping
+                if subtotal_row.page == fee_row.page == net_row.page
+                and _row_center_safe(subtotal_row) < _row_center_safe(fee_row) < _row_center_safe(net_row)
+                and abs(subtotal + fee - net) <= 0.01
+            }
+            if len(subtotals) == 1:
+                subtotal = next(iter(subtotals))
+                po.totals.subtotal = subtotal
+                suspicious = suspicious or (current is not None and abs(current - subtotal) <= 0.01)
         if suspicious:
             po.totals.total_gross=None; po.totals.total_after_tax=None; po.totals.amount_due=None; po.totals.grand_total=None
     if shipping:
@@ -5606,7 +5628,7 @@ def _enhance_header_terms_addresses_v45(po, tables):
                         po.purchase_order.expected_delivery_date=_make_table_field(value, table.source.page, kind="date", confidence=float(table.confidence))
                     else:
                         po.logistics.requested_delivery_date=value
-                elif "mode" in h and "livraison" in h:
+                elif re.fullmatch(r"mode\s+(?:de\s+)?(?:livraison|transport)|shipping method", h):
                     po.logistics.shipping_method=value
                 elif "type" in h and ("delai" in h or "livraison" in h):
                     po.logistics.delivery_terms=value

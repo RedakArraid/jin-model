@@ -4,6 +4,13 @@ from jin_runtime.output_quality import audit_and_repair_output, build_formatted_
 
 
 class OutputQualityTests(unittest.TestCase):
+    def test_gross_below_net_is_flagged_even_when_vat_is_missing(self):
+        payload = {"business_extractions": {"purchase_order": {
+            "totals": {"total_net": 185.30, "total_gross": 165.30},
+        }}}
+        out = audit_and_repair_output(payload)
+        self.assertIn("TOTAL_ARITHMETIC_MISMATCH", {issue["code"] for issue in out["output_quality"]["issues"]})
+
     def test_real_core_schema_audits_lines_beside_header(self):
         payload = {"business_extractions": {"purchase_order": {
             "purchase_order": {"number": {"value": "PO-123"}},
