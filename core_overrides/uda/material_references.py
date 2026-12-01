@@ -65,6 +65,7 @@ class ResolvedMaterialReference:
 
 
 _QUALIFIED_NUMERIC_REFERENCE = re.compile(r"(?P<base>\d+(?:[ .-]+\d+)*)\s*/\s*[A-Z]{1,4}")
+_ARTICLE_DIVIDERS = re.compile(r"\s*[-‐‑‒–—]\s*")
 
 
 def normalize_reference(value: object) -> str:
@@ -931,16 +932,17 @@ def enrich_supplier_material_roles(lines, config: dict | None = None) -> int:
     for line in lines or []:
         existing_supplier = getattr(line, "supplier_material_number", None)
         source = existing_supplier or getattr(line, "material_number", None)
-        if source and _QUALIFIED_NUMERIC_REFERENCE.fullmatch(
-            unicodedata.normalize("NFKC", str(source)).upper().strip()
-        ):
-            match = score_material_reference(source, profile, min_score=threshold)
-            if match.supported and re.fullmatch(r"\d{7,13}", match.normalized):
+        token = unicodedata.normalize("NFKC", str(source or "")).upper().strip()
+        qualified = _QUALIFIED_NUMERIC_REFERENCE.fullmatch(token)
+        candidate = normalize_reference(qualified["base"]) if qualified else _ARTICLE_DIVIDERS.sub("", token)
+        if candidate != token and re.fullmatch(r"[A-Z0-9]+", candidate):
+            match = score_material_reference(candidate, profile, min_score=threshold)
+            if match.supported or (existing_supplier and not qualified):
                 line.material_reference_source_value = str(source)
                 line.supplier_material_number = match.normalized
                 for field in ("material_number", "article_number", "product_code"):
                     value = getattr(line, field, None)
-                    if value and normalize_reference(value) == match.normalized:
+                    if value and (value == source or _ARTICLE_DIVIDERS.sub("", normalize_reference(value)) == match.normalized):
                         setattr(line, field, match.normalized)
                 changed += 1
                 continue

@@ -244,7 +244,7 @@ def _clean_contact_name(value: Any) -> str | None:
     if (
         not text
         or len(text) > 80
-        or _name_key(text) in {"RETOURA", "RETOUR", "CONTACT"}
+        or _name_key(text) in {"RETOURA", "RETOUR", "CONTACT", "TEL", "FAX", "EMAIL", "TELECOPIE"}
         or re.fullmatch(
             r"PAGE\s*:?\s*\d+(?:\s*(?:/|DE)\s*\d+)?",
             text,

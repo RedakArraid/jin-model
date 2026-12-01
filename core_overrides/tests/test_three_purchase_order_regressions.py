@@ -52,6 +52,25 @@ def test_native_article_and_internal_columns_keep_the_freight_separate():
     assert (charges[0].charge_type, charges[0].code, charges[0].amount) == ("shipping", "TRANSPORTPD", 20)
 
 
+def test_geometry_table_separates_public_price_net_price_and_freight():
+    source = page([
+        (438, [("Référence", 18, 67), ("Désignation", 84, 150), ("P.P.", 376, 393),
+               ("HT", 395, 409), ("Rem", 411, 434), ("Quantité", 440, 478),
+               ("Prix", 499, 517), ("HT", 519, 530), ("Montant", 542, 578), ("HT", 579, 590)]),
+        (472, [("87168340540", 18, 79), ("ECHANGEUR A PLAQUES 28KW", 84, 228),
+               ("215,00", 375, 406), ("1,000", 448, 472), ("PCE", 476, 495),
+               ("122,55", 500, 530), ("122,55", 553, 583)]),
+        (488, [("PORT", 18, 44), ("PORT BOSCH", 84, 144), ("20,00", 380, 406),
+               ("1,000", 448, 472), ("TRP", 476, 495), ("20,00", 505, 530), ("20,00", 558, 583)]),
+    ])
+    lines, charges = _extract_geometry_table_items_v46([source], load_config(), "EUR")
+    line, = lines
+    charge, = charges
+    assert (line.description, line.uom) == ("ECHANGEUR A PLAQUES 28KW", "PCE")
+    assert (line.gross_unit_price, line.net_unit_price, line.line_total) == (215, 122.55, 122.55)
+    assert (charge.charge_type, charge.description, charge.amount) == ("shipping", "PORT BOSCH", 20)
+
+
 def test_order_header_reads_the_supplier_code_from_the_value_row():
     source = page([
         (160, [("Date", 20, 60), ("Fournisseur", 120, 170), ("N° Commande", 200, 260)]),

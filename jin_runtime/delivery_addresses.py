@@ -957,6 +957,8 @@ def clean_delivery_address(block: dict[str, Any]) -> dict[str, Any]:
     if not any(components.get(key) for key in ("street", "industrial_zone", "business_park", "lieu_dit")):
         warnings.append("DELIVERY_THOROUGHFARE_OR_SITE_MISSING")
     source_formatted = _text(block.get("formatted_address"))
+    if source_formatted:
+        source_formatted = re.sub(r",(?:\s*,)+", ",", source_formatted)
     one_line = ", ".join(label_lines)
     status = "VERIFIED_CANONICAL" if verified else "STRUCTURED_UNVERIFIED"
     if warnings:

@@ -313,7 +313,9 @@ def extract_header(rows: list[TextRow], default_currency: str = "EUR") -> tuple[
     if inc:
         logistics.incoterm = inc.group(1).upper()
         if inc.group(2):
-            logistics.incoterm_location = clean_text(inc.group(2))
+            location = (clean_text(inc.group(2)) or "").strip(" -:–—")
+            if not (logistics.incoterm == "DDP" and ascii_fold(location).lower() == "rendu droits acquittes"):
+                logistics.incoterm_location = location or None
 
     pm = re.search(r"(?:payment\s*terms|conditions?\s+de\s+paiement|zahlungsbedingungen)\s*[:\-]?\s*([^\n]{2,100})", joined, flags=re.I)
     if pm:
@@ -1857,7 +1859,7 @@ def enhance_commercial_terms(rows: list[TextRow], commercial: CommercialTerms, l
         if not commercial.freight_terms and "port franco" in folded:
             commercial.freight_terms = "Port franco"
         if not logistics.delivery_location:
-            m = re.search(r"\bdepot\s+([a-zÀ-ÿ._-]+)", folded)
+            m = re.search(r"\bdepot\s+(?!(?:sera|seront|est|sont)\s+ferm)([a-zÀ-ÿ._-]+)", folded)
             if m:
                 logistics.delivery_location = clean_text(m.group(1)).title()
         if not logistics.delivery_terms and re.search(r"type\s+livraison", folded):

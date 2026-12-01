@@ -20,6 +20,7 @@ _FR_VAT_RE = re.compile(
 )
 _FRENCH_REGISTRATION_RE = re.compile(
     r"\b(?P<type>SIRET|SIREN)\s*(?:N\s*(?:[°ºO]|UMERO)?\s*)?[:#.-]?\s*"
+    r"(?:NUM[ÉE]RO\s+D['’]IDENTIFICATION\s+FISCALE\s*[:#.-]?\s*)?"
     r"(?P<number>(?:\d[ .-]*){13}\d|(?:\d[ .-]*){8}\d)(?!\d)",
     re.I,
 )

@@ -821,6 +821,8 @@ def _extract_geometry_table_items_v46(pages, config: dict, default_currency: str
                 # purchase price. Keep the dotted form because ``header_token``
                 # intentionally preserves punctuation inside an OCR token.
                 if wl in {"pu","px","prix","pa","p.a"} or "unitaire" in wl: anchors.setdefault("price", center(w))
+                if wl in {"pp", "p.p"} and re.search(r"\bp\.?p\s+ht\b", low):
+                    anchors["public_price"] = center(w)
                 if wl == "net" and "price" in anchors and center(w)>anchors["price"]:
                     anchors["price"]=(anchors["price"]+center(w))/2
                 elif wl == "net": anchors.setdefault("price", center(w))
@@ -957,8 +959,15 @@ def _extract_geometry_table_items_v46(pages, config: dict, default_currency: str
                     for line in pg.vector_lines
                 ):
                     table_bottom = min(table_bottom, bottom)
-        for row in rows[header_idx+1:]:
+        slash_reference_layout = header_idx >= 0 and bool(re.fullmatch(
+            r"reference nombre designation quantite prix h\.?\s*t\.? montant",
+            _fold(rows[header_idx].text),
+        ))
+        for row_index in range(header_idx + 1, len(rows)):
+            row = rows[row_index]
             low=_fold(row.text)
+            if slash_reference_layout and re.fullmatch(r"soit\s*:\s*\d+(?:[,.]\d+)?", low):
+                continue
             if typed_columns and _is_line_table_stop(low):
                 break
             # Test complete rows before clipping them into table columns: a
@@ -1085,7 +1094,8 @@ def _extract_geometry_table_items_v46(pages, config: dict, default_currency: str
                         [w.text for w in left if sec_x is None or center(w)>=sec_desc_boundary]
                     )
                     cont=" ".join(cont_words).strip()
-                    if cont in {current.material_number,current.supplier_material_number}:
+                    if cont in {current.material_number, current.supplier_material_number,
+                                current.material_reference_source_value}:
                         continue
                     # Commercial conditions and explicit offer/derogation
                     # references belong to their dedicated extractors, not to
@@ -1208,6 +1218,12 @@ def _extract_geometry_table_items_v46(pages, config: dict, default_currency: str
             auxiliary=[anchors[key] for key in ("ua","up","internal_reference") if key in anchors]
             auxiliary_start=min(auxiliary)-max(8,pg.width*0.012) if auxiliary else None
             secondary_word_ids={id(word) for word in secondary_words}
+            public_price_words = [
+                word for word in left
+                if "public_price" in anchors and numeric_token(word.text) is not None
+                and abs(center(word) - anchors["public_price"]) < pg.width * 0.045
+            ]
+            public_price_ids = {id(word) for word in public_price_words}
             row_desc_start=(
                 max(word.bbox[2] for word in secondary_words)
                 if secondary_words else sec_desc_boundary
@@ -1216,12 +1232,17 @@ def _extract_geometry_table_items_v46(pages, config: dict, default_currency: str
                 # "Nombre" (pack count) lies between Ref Four and Designation.
                 # Do not prepend "1 PCE" to the product name.
                 row_desc_start = max(row_desc_start, desc_x - max(8.0, pg.width * 0.012))
-            desc_words=[w.text for w in left if w is not code_word and w is not barcode_word and id(w) not in secondary_word_ids and (sec_x is None or center(w)>=row_desc_start)
+            desc_words=[w.text for w in left if w is not code_word and w is not barcode_word and id(w) not in secondary_word_ids and id(w) not in public_price_ids and (sec_x is None or center(w)>=row_desc_start)
                         and (unit_anchor is None or center(w)<unit_anchor-15)
                         and (auxiliary_start is None or center(w)<auxiliary_start)
                         and (desc_family_boundary is None or center(w)<desc_family_boundary)]
             desc=" ".join(desc_words).strip()
             desc=re.sub(r"^[-–—|]+\s*", "", desc)
+            pack_prefix = re.match(
+                r"^\s*/\s*\d+(?:[,.]\d+)?\s*(?:PCE|PCS|PIECES?|U|UN)\s+(?=\S)", desc, re.I,
+            ) if slash_reference_layout else None
+            if pack_prefix:
+                desc = desc[pack_prefix.end():]
             product_family=None
             if desc_family_boundary is not None:
                 family_words=[w.text for w in left
@@ -1229,15 +1250,15 @@ def _extract_geometry_table_items_v46(pages, config: dict, default_currency: str
                 product_family=" ".join(family_words).strip() or None
             unit_words=[w.text.strip("|[]") for w in row.words if unit_anchor is not None and abs(center(w)-unit_anchor)<max(15,pg.width*0.012)]
             if not unit_words:
-                unit_words=[w.text for w in row.words if qx < center(w) < qp
-                            and re.fullmatch(r"(?:PCE|PIECE|PCS|EA|UN|U|KG|M|L)", w.text, re.I)]
+                unit_words=[w.text for w in row.words if qx < center(w) < (px if public_price_words else qp)
+                            and re.fullmatch(r"(?:PCE|PIECE|PCS|EA|UN|U|KG|M|L|TRP)", w.text, re.I)]
             kind=_fee_kind(f"{code} {desc}")
             if kind and re.search(r"\b(?:frais\s+de\s+(?:port|livraison)|shipping|freight)\b",low):
                 kind="shipping"
             conf=max(0.0,min(1.0,float(row.confidence)*0.99))
             if kind:
                 parent=None if kind=="shipping" else current
-                charge_description=" ".join(w.text for w in left).strip()
+                charge_description=desc if (public_price_words or pack_prefix) and desc else " ".join(w.text for w in left).strip()
                 charges.append(AdditionalCharge(
                     charge_type=kind, code=(
                         None if kind == "shipping" and _fold(code) == "frais"
@@ -1249,7 +1270,7 @@ def _extract_geometry_table_items_v46(pages, config: dict, default_currency: str
                     parent_line_number=parent.line_number if parent else None,
                     parent_material_number=parent.material_number if parent else None,
                     supplier_reference=parent.supplier_material_number if parent else None,
-                    quantity=qty, uom=parent.uom if parent else None,
+                    quantity=qty, uom=parent.uom if parent else next(iter(unit_words), None),
                     unit_price=price, amount=amount if amount is not None else (qty*price if qty is not None and price is not None else None),
                     currency=default_currency, page=pg.page, confidence=conf,
                     evidence=Evidence(page=pg.page,bbox=row.bbox,source_text=row.text,extraction_method="geometry_table_recovery"),
@@ -1285,17 +1306,30 @@ def _extract_geometry_table_items_v46(pages, config: dict, default_currency: str
             customer_reference=(
                 code if secondary_is_customer_left or secondary_is_supplier_right else secondary
             )
+            wrapped_reference = None
+            reference_row = rows[row_index + 1] if row_index + 1 < len(rows) else None
+            if pack_prefix and reference_row and abs(reference_row.bbox[0] - code_word.bbox[0]) <= 4:
+                gap = reference_row.bbox[1] - row.bbox[3]
+                candidate = re.sub(r"[\s-]", "", reference_row.text)
+                if (-2 <= gap <= max(4, row.bbox[3] - row.bbox[1])
+                        and len(reference_row.words) <= 3 and re.fullmatch(r"\d{10,11}", candidate)):
+                    customer_reference, supplier_reference = code, candidate
+                    wrapped_reference = reference_row
+            bbox = _bbox_union(row.words + wrapped_reference.words) if wrapped_reference else row.bbox
+            raw_text = f"{row.text} | {wrapped_reference.text}" if wrapped_reference else row.text
             current=LineItem(
                 line_number=str(len(items)+1), material_number=supplier_reference,
                 article_number=supplier_reference,
                 customer_material_number=customer_reference,
+                material_reference_source_value=wrapped_reference.text if wrapped_reference else None,
                 supplier_material_number=supplier_reference, description=desc or None,
                 ean=barcode_word.text if barcode_word is not None else None,
                 product_family=product_family,
                 quantity=qty, ordered_quantity=qty, unit_price=price, net_unit_price=price,
+                gross_unit_price=number_from_words(public_price_words),
                 uom=" ".join(unit_words) or None,
                 line_total=amount, line_net_amount=amount, currency=default_currency,
-                raw_text=row.text, page=pg.page, bbox=row.bbox, confidence=conf,
+                raw_text=raw_text, page=pg.page, bbox=bbox, confidence=conf,
             )
             items.append(current)
     return _dedupe_line_items(items), charges
@@ -4285,6 +4319,221 @@ def _repair_order_date_delivery_collision_v5170(po, pages, config: dict):
     return po, 1
 
 
+def _recover_reference_header_order_date(po, pages):
+    """Read the date paired with the printed PO reference in the header."""
+    from po_ocr.normalize import parse_date
+
+    if not pages or not po.purchase_order.number.value:
+        return
+    rows = all_rows([pages[0]])
+    if not any(re.match(r"^commande fournisseur\b", _fold(row.text))
+               for row in rows if row.bbox[1] < pages[0].height * 0.30):
+        return
+    order_reference = _fold(str(po.purchase_order.number.value))
+    for row, next_row in zip(rows, rows[1:]):
+        if row.bbox[1] > pages[0].height * 0.30:
+            break
+        if not re.fullmatch(r"reference\s*:\s*" + re.escape(order_reference), _fold(row.text)):
+            continue
+        if next_row.bbox[1] - row.bbox[1] > pages[0].height * 0.04:
+            return
+        date = re.match(
+            r"(?i)^du\s*:\s*(\d{1,2}(?:\s+[a-zà-ÿ]+\s+\d{4}|[./-]\d{1,2}[./-]\d{2,4}))\b",
+            next_row.text.strip(),
+        )
+        if date and parse_date(date[1]):
+            field = _make_table_field(date[1], pages[0].page, kind="date", confidence=next_row.confidence)
+            field.evidence.bbox = next_row.bbox
+            field.evidence.source_text = f"{row.text}\n{next_row.text}"
+            field.evidence.extraction_method = "reference_header_date"
+            po.purchase_order.order_date = field
+        return
+
+
+_TAGGED_ITEM_TABLE_HEADER = re.compile(
+    r"^(?:d\s*e\s*s\s*i\s*g\s*n\s*a\s*t\s*i\s*o\s*n)\s+quantite\s+uc\s+prix\s+ht\s+ut\s+mt\.?\s+euro$"
+)
+_TAGGED_ITEM_CODE = re.compile(r"^code article\s*:\s*(?P<code>[A-Z0-9][A-Z0-9 -]{2,30})$", re.I)
+_TAGGED_ITEM_MONEY = r"(?:\d{1,3}(?:[ .]\d{3})+|\d+)[,.]\d{2}"
+_TAGGED_ITEM_TOTAL = re.compile(rf"^total\s+[.\s]*({_TAGGED_ITEM_MONEY})\s*$", re.I)
+
+
+def _tagged_supplier_reference_items(pages, currency):
+    """Read explicit # supplier codes paired with a preceding customer article code."""
+    from po_ocr.models import Evidence, LineItem
+    from po_ocr.normalize import normalize_unit
+
+    product = re.compile(
+        rf"(?P<description>.+?)\s*#(?P<ref>[A-Z0-9]+(?:-[A-Z0-9]+)*)\s+"
+        rf"(?P<qty>\d+(?:[,.]\d{{1,3}})?)\s+(?P<unit>[A-Z]{{1,5}})\s+"
+        rf"(?P<price>{_TAGGED_ITEM_MONEY})\s+[A-Z]{{1,5}}\s+(?P<amount>{_TAGGED_ITEM_MONEY})$",
+        re.I,
+    )
+    items = []
+    printed_totals = []
+    for pg in pages:
+        code_row = None
+        inside_table = False
+        for row in all_rows([pg], y_factor=0.5):
+            low = _fold(row.text)
+            if _TAGGED_ITEM_TABLE_HEADER.fullmatch(low):
+                inside_table = True
+                continue
+            if not inside_table:
+                continue
+            total = _TAGGED_ITEM_TOTAL.fullmatch(low)
+            if total:
+                printed_totals.append(_parse_native_decimal(total[1]))
+                break
+            code = _TAGGED_ITEM_CODE.fullmatch(row.text)
+            if code:
+                if code_row:
+                    return [], None
+                code_row = (code["code"], row.text)
+                continue
+            if not code_row or not low.strip("_* "):
+                continue
+            item = product.fullmatch(row.text)
+            if not item:
+                return [], None
+            qty, price, amount = (_parse_native_decimal(item[key]) for key in ("qty", "price", "amount"))
+            if None in (qty, price, amount) or qty <= 0 or abs(qty * price - amount) > 0.011:
+                return [], None
+            reference = item["ref"]
+            if not any(ch.isdigit() for ch in reference):
+                return [], None
+            source = f"{code_row[1]}\n{row.text}"
+            items.append(LineItem(
+                line_number=str(len(items) + 1), material_number=reference,
+                article_number=reference, supplier_material_number=reference,
+                customer_material_number=code_row[0], description=item["description"].strip(),
+                quantity=qty, ordered_quantity=qty, uom=normalize_unit(item["unit"]),
+                unit_price=price, net_unit_price=price, line_total=amount, line_net_amount=amount,
+                currency=currency, page=pg.page, bbox=row.bbox, raw_text=source,
+                confidence=row.confidence * 0.99,
+                evidence=Evidence(page=pg.page, bbox=row.bbox, source_text=source,
+                                  extraction_method="tagged_supplier_reference_table"),
+            ))
+            code_row = None
+        if code_row:
+            return [], None
+    return items, printed_totals[0] if len(printed_totals) == 1 else None
+
+
+def _reconcile_tagged_supplier_order(po, pages, total):
+    """Use the HT column semantics and the separately boxed addressee."""
+    from po_ocr.address_intelligence import parse_address
+    from po_ocr.models import Address
+
+    totals = po.totals
+    if (total is not None and not po.additional_charges and po.lines
+            and all(line.line_net_amount is not None for line in po.lines)
+            and abs(total - sum(line.line_net_amount for line in po.lines)) <= 0.011
+            and totals.total_vat is None and totals.total_tax is None
+            and totals.total_before_tax in (None, total) and totals.total_net in (None, total)
+            and not any(re.search(r"(?im)^\W*(?:total\s+t[.\s]*t[.\s]*c\b|net a payer\b)", _fold(pg.text))
+                        for pg in pages)):
+        totals.total_before_tax = totals.total_net = totals.subtotal = total
+        for name in ("total_gross", "total_after_tax", "grand_total", "amount_due"):
+            if getattr(totals, name) == total:
+                setattr(totals, name, None)
+
+    text = pages[0].text
+    boxed = re.findall(r"(?m)![ \t]*([^!\n]+?)[ \t]*![ \t]*$", text)
+    boxed = [value.strip() for value in boxed if value.strip()]
+    if len(boxed) >= 3 and not _bad_party_name(boxed[0]):
+        contact = {"tel": None, "fax": None}
+        address_lines = []
+        for value in boxed[1:]:
+            field = re.fullmatch(r"(?i)(tel|fax)\s*:\s*([+\d .-]+)", value)
+            if field:
+                contact[field[1].lower()] = field[2].strip()
+            else:
+                address_lines.append(value)
+        addr, _, _ = parse_address(Address(raw_lines=address_lines), infer_country=True)
+        if addr.street and addr.postal_code and addr.city:
+            po.supplier.name = po.supplier.legal_name = boxed[0]
+            po.supplier.address = addr
+            po.supplier.phone = po.supplier.contact.phone = contact["tel"]
+            po.supplier.fax = po.supplier.contact.fax = contact["fax"]
+            issuer_phone = re.search(r"(?im)^tel\s*:?\s*([+\d .]+)(?=-|\s+siret\b)", text)
+            if issuer_phone:
+                po.buyer.phone = po.buyer.contact.phone = issuer_phone[1].strip()
+    routing = re.search(r"(?im)^voici notre identifiant d.adressage\s*:.*?-(\d+)\s*$", text)
+    if routing and routing[1] == po.supplier.code:
+        po.supplier.code = None
+    shipping = re.search(r"(?im)^mode d.exp[ée]dition\s*:\s*([^\n]+)$", text)
+    if shipping and not po.logistics.shipping_method:
+        po.logistics.shipping_method = shipping[1].strip()
+
+
+def _recover_supplier_order_parties(po, pages):
+    """Keep the legal issuer, delivery site and right-hand addressee distinct."""
+    from po_ocr.address_intelligence import parse_address
+    from po_ocr.models import Address
+
+    if not pages or not re.search(
+        r"(?im)^\s*(?:adresse de livraison\s+)?commande fournisseur\b", pages[0].text or "",
+    ):
+        return
+    page = pages[0]
+    lines = (page.text or "").splitlines()
+    ship_name = _fold(po.ship_to.name)
+    issuer = next((match[1].strip() for text in lines if (match := re.match(
+        r"^([A-Z][A-Z0-9 &.'-]{2,45}?)\s+(?:-\s+(?:Rue|Av\.|Avenue|Route)\b|au capital\b)", text,
+    )) and (ship_name == _fold(match[1]) or ship_name.startswith(_fold(match[1]) + " "))), None)
+    if issuer and (
+        _company_name_quality_v48(po.buyer.name) < 0.62 or _fold(po.buyer.name) == ship_name
+    ):
+        po.buyer.name = po.buyer.legal_name = issuer
+    contact = re.search(r"(?im)^suivi par\s*:\s*([^\n:]{3,60})$", page.text or "")
+    if contact and issuer and _company_name_quality_v48(contact[1].strip()) >= 0.62:
+        po.buyer.contact.name = contact[1].strip()
+
+    if not _bad_party_name(po.supplier.name) and po.supplier.address.postal_code:
+        return
+    rows = all_rows([page], y_factor=0.42)
+    for index, row in enumerate(rows):
+        if not re.match(r"^adresse de livraison\b", _fold(row.text)):
+            continue
+        # The right-hand addressee starts beside the delivery label or beside
+        # the known delivery site on the immediately following row.
+        right = [word for word in row.words if word.bbox[0] > page.width * 0.43]
+        if not right and index + 1 < len(rows) and ship_name:
+            following = rows[index + 1]
+            split = page.width * 0.43
+            left = " ".join(word.text for word in following.words if word.bbox[0] <= split)
+            if _fold(left) == ship_name and following.bbox[1] - row.bbox[1] < page.height * 0.04:
+                index, row = index + 1, following
+                right = [word for word in row.words if word.bbox[0] > split]
+        name = " ".join(word.text for word in right)
+        if _bad_party_name(name) or _company_name_quality_v48(name) < 0.66:
+            continue
+        left_edge = right[0].bbox[0] - 4
+        fragments = [
+            text for following in rows[index + 1:index + 8]
+            if following.bbox[1] - row.bbox[1] < page.height * 0.08
+            if (text := " ".join(word.text for word in following.words if word.bbox[0] >= left_edge))
+        ]
+        if len(fragments) < 2:
+            continue
+        address, _, _ = parse_address(Address(raw_lines=fragments[:3]), infer_country=True)
+        if address.street and address.postal_code and address.city:
+            po.supplier.name = po.supplier.legal_name = name
+            po.supplier.address = address
+            fax = re.sub(r"\D", "", po.supplier.fax or "")
+            if fax and fax in re.sub(r"\D", "", po.buyer.vat_number or ""):
+                po.supplier.fax = po.supplier.contact.fax = None
+            for fragment in fragments[2:]:
+                phone = re.match(r"(?i)^t[ée]l\.?\s*:\s*([+\d .-]+)", fragment)
+                printed_fax = re.search(r"(?i)(?:^|/)\s*fax\s*:\s*([+\d .-]+)", fragment)
+                if phone:
+                    po.supplier.phone = po.supplier.contact.phone = phone[1].strip()
+                if printed_fax:
+                    po.supplier.fax = po.supplier.contact.fax = printed_fax[1].strip()
+            return
+
+
 def _repair_supplier_from_explicit_header_v5202(po, pages, config: dict):
     """Replace a section heading or table amount mistaken for a supplier name.
 
@@ -5466,10 +5715,75 @@ def _repair_packed_fee_rows(table, items, default_currency: str = "EUR"):
     return items, charges
 
 
+def _wrapped_discount_table_items(table, currency):
+    """Assemble native rows whose designation starts above the commercial cells."""
+    from decimal import Decimal, ROUND_HALF_UP
+    from po_ocr.models import Evidence, LineItem
+    from po_ocr.normalize import normalize_unit
+
+    data = table.data or []
+    if not data:
+        return []
+    columns = {_fold(str(cell or "")).strip("."): i for i, cell in enumerate(data[0])}
+    fields = ("reference", "designation", "un", "prix u", "remise", "quantite", "montant")
+    if not all(name in columns for name in fields):
+        return []
+
+    items = []
+    reference = None
+    description = []
+    for row in data[1:]:
+        code, name, unit, price, discount, quantity, amount = (
+            " ".join(str(row[columns[field]] or "").split()) if columns[field] < len(row) else ""
+            for field in fields
+        )
+        if code:
+            if reference or not re.fullmatch(r"[A-Z0-9][A-Z0-9-]{4,24}", code, re.I) or not re.search(r"\d", code):
+                return []
+            reference = code
+            description = []
+        if not reference:
+            continue
+        if name:
+            description.append(name)
+        if not any((price, discount, quantity, amount)):
+            continue
+        gross, rate, qty, net_amount = map(_parse_native_decimal, (price, discount, quantity, amount))
+        if not description or None in (gross, qty, net_amount) or qty <= 0 or gross < 0:
+            return []
+        if discount and (rate is None or not 0 <= rate <= 100):
+            return []
+        net = Decimal(str(gross)) * (1 - Decimal(str(rate or 0)) / 100)
+        net_rounded = float(net.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+        if abs(qty * net_rounded - net_amount) > 0.011:
+            if abs(qty * float(net) - net_amount) > 0.011:
+                return []
+            net_rounded = float(net)
+        name = " ".join(description)
+        source = " | ".join(value for value in (reference, name, unit, price, discount, quantity, amount) if value)
+        items.append(LineItem(
+            line_number=str(len(items) + 1), material_number=reference,
+            article_number=reference, supplier_material_number=reference, description=name,
+            quantity=qty, ordered_quantity=qty, uom=normalize_unit(unit) if unit else None,
+            unit_price=net_rounded, gross_unit_price=gross, net_unit_price=net_rounded,
+            discount_percent=rate, line_total=net_amount, line_net_amount=net_amount,
+            currency=currency, page=table.source.page, confidence=float(table.confidence) * 0.997,
+            raw_text=source,
+            evidence=Evidence(page=table.source.page, source_text=source,
+                              extraction_method="wrapped_discount_table"),
+        ))
+        reference = None
+    return items if reference is None else []
+
+
 def _native_table_line_items_and_charges(tables, default_currency: str = "EUR", pages=None):
     from po_ocr.extract import line_item_set_quality
     all_items=[]; all_charges=[]
     for table in tables:
+        wrapped_discount = _wrapped_discount_table_items(table, default_currency)
+        if wrapped_discount:
+            all_items.extend(wrapped_discount)
+            continue
         fee_items, fee_charges = _rexellike_product_fee_table(table, default_currency=default_currency)
         dual_reference = _dual_reference_stacked_native_table_items_v67(table, default_currency=default_currency)
         dual_charges = []
@@ -9648,6 +9962,7 @@ def enhance_purchase_order_with_native_structure(po, tables, pages, config: dict
     po = _enhance_strict_order_number_v47(po, pages, config)
     po, _ = _recover_split_header_order_date_v5202(po, pages, config)
     table_lines, table_charges = _native_table_line_items_and_charges(tables, default_currency=default_currency, pages=pages)
+    tagged_lines, tagged_total = _tagged_supplier_reference_items(pages, default_currency)
     geometry_lines, geometry_charges = _extract_geometry_table_items_v46(pages, config, default_currency=default_currency)
     receipt_date_lines = _dual_reference_receipt_date_items_v5169(
         pages, config, default_currency=default_currency
@@ -9766,6 +10081,8 @@ def enhance_purchase_order_with_native_structure(po, tables, pages, config: dict
     hypotheses=[("current",po.lines,po.additional_charges,0.0)]
     suppressed_hypotheses={}
     if table_lines: hypotheses.append(("native_table",table_lines,table_charges,0.18))
+    if tagged_lines:
+        hypotheses.append(("tagged_supplier_reference", tagged_lines, [], 0.24))
     if geometry_lines: hypotheses.append(("geometry",geometry_lines,geometry_charges,0.08))
     if receipt_date_lines:
         hypotheses.append(("dual_reference_receipt_date",receipt_date_lines,[],0.27))
@@ -9999,6 +10316,12 @@ def enhance_purchase_order_with_native_structure(po, tables, pages, config: dict
     po, parser_diag["explicit_eco_tax_total_reconciliations"] = (
         _reconcile_explicit_eco_tax_total_v5176(po, pages, config)
     )
+    if po.totals.subtotal == po.totals.total_net and po.totals.total_net is not None and po.lines:
+        port = sum(charge.amount or 0 for charge in po.additional_charges if charge.charge_type == "shipping")
+        if port and all(line.line_total is not None for line in po.lines):
+            product_total = sum(line.line_total for line in po.lines)
+            if abs(product_total + port - po.totals.total_net) <= 0.01:
+                po.totals.subtotal = round(product_total, 2)
     po = _sanitize_internal_reference_v47(po)
     po.supplier.code = _normalize_labeled_party_code_v5166(
         _supplier_code_from_order_header(pages) or po.supplier.code
@@ -10016,6 +10339,10 @@ def enhance_purchase_order_with_native_structure(po, tables, pages, config: dict
         )
     )
     _repair_dual_reference_order_parties(po, pages)
+    _recover_supplier_order_parties(po, pages)
+    _recover_reference_header_order_date(po, pages)
+    if parser_diag["selected"] == "tagged_supplier_reference":
+        _reconcile_tagged_supplier_order(po, pages, tagged_total)
     _repair_net_line_table_summary(po, pages)
     # Refresh normalized address-role records after structural party corrections.
     po.business_addresses = build_business_addresses(po, pages, config)
