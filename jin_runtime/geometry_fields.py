@@ -868,6 +868,26 @@ def _top_location_date_v3(rows, explicit_order_number):
 
 def _anchored_fields_v3(rows):
     out = anchored_fields(rows)
+    labelled_dates = []
+    for row in rows:
+        tokens, norms = row["tokens"], row["norms"]
+        if row["cy"] > tokens[0]["page_height"] * 0.35:
+            break
+        for index, norm in enumerate(norms):
+            if norm != "DATE":
+                continue
+            start = index + 2 if norms[index + 1:index + 2] == ["DE"] else index + 1
+            if norms[start:start + 1] not in (["COMMANDE"], ["CDE"]):
+                continue
+            value = next((token for token, key in zip(tokens[start + 1:], norms[start + 1:]) if key), None)
+            if value and DATE_RE.fullmatch(value["text"].strip()):
+                candidate = _field(value["text"].strip(), value["bbox"], value, 0.997)
+                candidate["source"] = "geometry_explicit_order_date_v3"
+                candidate["source_text"] = row["text"]
+                labelled_dates.append(candidate)
+    labelled_date = labelled_dates[0] if len({c["value"] for c in labelled_dates}) == 1 else None
+    if labelled_date:
+        out["order_date"] = labelled_date
 
     explicit_order_number = _explicit_order_number_v3(rows)
     if explicit_order_number:
@@ -878,7 +898,7 @@ def _anchored_fields_v3(rows):
         # These candidates are deliberately gated by the same strong order
         # identifier.  They must be wired here: merely defining the helpers
         # leaves source-backed header dates invisible to reconciliation.
-        explicit_order_date = _adjacent_order_date_v3(
+        explicit_order_date = labelled_date or _adjacent_order_date_v3(
             rows,
             explicit_order_number,
         ) or _top_location_date_v3(rows, explicit_order_number)

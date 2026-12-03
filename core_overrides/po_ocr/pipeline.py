@@ -16,8 +16,8 @@ from .extract import (all_rows, extract_header, extract_parties, extract_lines, 
 from .ingest import describe_file, open_image, render_pdf_page
 from .models import DocumentMeta, PageResult, PurchaseOrderResult, PurchaseOrderHeader
 from .layout_guides import extract_vector_layout
-from .ocr import tesseract_page_with_diagnostics
-from .pdf_native import is_native_page, extract_native_page
+from .ocr import tesseract_page_with_diagnostics, words_to_text
+from .pdf_native import is_native_page, extract_native_page, normalize_native_page_rotation, recover_native_masthead
 from .preprocess import preprocess
 from .rl_policy import PROFILES, classify_image_details, load_policy, ranked_actions, apply_profile
 from .validate import validate
@@ -201,10 +201,17 @@ class PurchaseOrderOCR:
             for index, page in enumerate(doc):
                 page_no = index + 1
                 if is_native_page(page, self.config["pdf"]):
+                    rotation = normalize_native_page_rotation(page)
                     text, words, conf = extract_native_page(page, page_no, self.config["pdf"])
+                    if rotation and page_no == 1 and self.config["pdf"].get("hybrid_native_ocr_enabled", True):
+                        masthead = recover_native_masthead(page, words, self.config["pdf"])
+                        if masthead:
+                            words.append(masthead)
+                            text = words_to_text(words)
                     vector_lines, vector_rectangles = extract_vector_layout(page, self.config.get("layout", {}))
                     pages.append(PageResult(page=page_no, width=page.rect.width, height=page.rect.height,
                                             source_type="native_pdf", text=text, words=words, confidence=conf,
+                                            rotation_applied=rotation,
                                             ocr_quality=conf,
                                             ocr_diagnostics={"hybrid_ocr_words": sum(w.source == "ocr" for w in words)},
                                             vector_lines=vector_lines, vector_rectangles=vector_rectangles))

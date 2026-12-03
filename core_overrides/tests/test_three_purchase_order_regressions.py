@@ -14,6 +14,7 @@ from uda.business import (
     _sanitize_summary_totals_v46,
     _semantic_text_table_items_v68,
     _supplier_code_from_order_header,
+    enhance_purchase_order_with_native_structure,
 )
 from uda.models import SourceRef, UniversalTable
 from jin_runtime.order_numbers import _explicit_geometry_prefix_is_compatible
@@ -69,6 +70,57 @@ def test_geometry_table_separates_public_price_net_price_and_freight():
     assert (line.description, line.uom) == ("ECHANGEUR A PLAQUES 28KW", "PCE")
     assert (line.gross_unit_price, line.net_unit_price, line.line_total) == (215, 122.55, 122.55)
     assert (charge.charge_type, charge.description, charge.amount) == ("shipping", "PORT BOSCH", 20)
+
+
+def test_public_price_table_keeps_printed_discounts_and_eco_fees_on_their_lines():
+    header = [("Référence", 18, 67), ("Désignation", 84, 150), ("P.P.", 376, 393),
+              ("HT", 395, 409), ("Quantité", 440, 478), ("Prix", 499, 517),
+              ("HT", 519, 530), ("Montant", 542, 578), ("HT", 579, 590)]
+    source = page([
+        (375, header),
+        (395, [("7716780263", 18, 79), ("SONDE EXTERIEURE", 84, 220),
+               ("25,00", 375, 406), ("1,00", 448, 472), ("PCE", 476, 495),
+               ("12,56", 500, 530), ("12,56", 553, 583)]),
+        (408, [("DEEE", 84, 112), ("0.04", 115, 132), ("0,04", 500, 530), ("0,04", 553, 583)]),
+        (421, [("Remise : 49,75", 84, 197)]),
+        (440, [("7733701932", 18, 79), ("CLIMATE 5000 M", 84, 220),
+               ("1", 375, 380), ("293,00", 382, 406), ("5,00", 448, 472), ("PCE", 476, 495),
+               ("552,76", 500, 530), ("2", 548, 553), ("763,79", 555, 583)]),
+        (453, [("- 4,1KW - R32", 84, 190)]),
+        (466, [("DEEE", 84, 112), ("7.69", 115, 135), ("7,69", 500, 530), ("38,45", 553, 583)]),
+        (479, [("Remises : 55,00 + 5,00", 84, 222)]),
+        (500, [("ALLEGE", 84, 126)]),
+    ])
+    summary = page([
+        (375, header),
+        (480, [("TOTAL HT DU BON :", 350, 480), ("2 776,35 €", 490, 570)]),
+        (500, [("TOTAL ECO-TAXES :", 350, 480), ("38,49 €", 490, 570)]),
+        (520, [("TOTAL HT + ECOTAXES :", 350, 480), ("2 814,84 €", 490, 570)]),
+    ], number=2)
+    config = load_config()
+    config["addresses"]["verification"]["enabled"] = False
+    result = enhance_purchase_order_with_native_structure(order(), [], [source, summary], config)
+    first, second = result.lines
+    assert first.discount_percent == 49.75
+    assert second.discount_percent == 57.25
+    assert second.notes == ["Remises : 55,00 + 5,00"]
+    assert second.description == "CLIMATE 5000 M - 4,1KW - R32"
+    assert (second.gross_unit_price, second.net_unit_price, second.line_total) == (1293, 552.76, 2763.79)
+    assert [(fee.parent_material_number, fee.quantity, fee.amount) for fee in result.additional_charges] == [
+        ("7716780263", 1, 0.04), ("7733701932", 5, 38.45),
+    ]
+    assert (result.totals.subtotal, result.totals.total_before_tax, result.totals.total_gross) == (
+        2776.35, 2814.84, None,
+    )
+
+
+def test_public_price_discount_requires_agreement_with_printed_net():
+    from uda.business import _apply_printed_public_price_discount
+
+    line = LineItem(gross_unit_price=1293, net_unit_price=552.76, line_total=2763.79)
+    assert not _apply_printed_public_price_discount(line, "Remises : 55,00 + 50,00")
+    assert line.discount_percent is None
+    assert line.net_unit_price == 552.76
 
 
 def test_order_header_reads_the_supplier_code_from_the_value_row():

@@ -558,6 +558,24 @@ class GeometryFieldTests(unittest.TestCase):
             fields["order_date"]["source"],
             "geometry_top_location_order_date_v3",
         )
+
+    def test_explicit_order_date_wins_over_location_and_delivery_dates_on_rotated_page(self):
+        with fitz.open() as doc:
+            sheet = doc.new_page(width=595, height=842)
+            for x, text in [
+                (45, "BON DE COMMANDE No 1.4346"),
+                (75, "Date de commande : 30.11.2026"),
+                (100, "Versailles, le 01-12-2026"),
+                (140, "Date de livraison souhaitee : 15.04.2027"),
+            ]:
+                sheet.insert_text((x, 780), text, rotate=90)
+            sheet.set_rotation(90)
+            data = doc.tobytes()
+        lines, source = _extract_first_page_lines(data, "fra+eng")
+        self.assertEqual(source, "native_pdf_text")
+        date = extract_geometry_suggestions(lines)["anchored_fields"]["order_date"]
+        self.assertEqual(date["value"], "30.11.2026")
+        self.assertEqual(date["source"], "geometry_explicit_order_date_v3")
     def test_delivery_site_without_street_is_kept(self):
         doc = fitz.open()
         page = doc.new_page(width=595, height=842)

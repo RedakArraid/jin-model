@@ -73,6 +73,10 @@ def _extract_first_page_lines(
         if not len(document):
             raise ValueError("PDF has no pages")
         page = document[0]
+        if page.rotation:
+            from po_ocr.pdf_native import normalize_native_page_rotation
+
+            normalize_native_page_rotation(page)
         rect = page.rect
         vector_lines, vector_rectangles = extract_vector_layout(page)
         groups: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)

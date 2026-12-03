@@ -458,7 +458,7 @@ def enrich_commercial_references(payload: dict[str, Any]) -> dict[str, Any]:
         line_number: Any = None,
         material_number: Any = None,
     ) -> None:
-        key = (kind, number)
+        key = (kind, number.casefold())
         record = records.setdefault(key, {
             "reference_type": kind,
             "number": number,
@@ -566,6 +566,7 @@ def enrich_commercial_references(payload: dict[str, Any]) -> dict[str, Any]:
         value = existing_quote.get("value")
         if value and _valid_reference(str(value)):
             remember("quote", str(value), existing_quote.get("evidence") or {})
+            records[("quote", str(value).casefold())]["number"] = str(value)
 
     for kind, list_key, singular, plural in (
         ("quote", "quote_references", "quote_number", "quote_numbers"),

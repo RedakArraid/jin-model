@@ -1848,14 +1848,22 @@ def enhance_commercial_terms(rows: list[TextRow], commercial: CommercialTerms, l
     for row in rows:
         folded = ascii_fold(row.text).lower()
         if not commercial.payment_terms:
-            m = re.search(r"\b(\d{1,3})\s*j(?:ours?)?\s+(?:le\s+)?(\d{1,2})\b", folded)
-            if m:
-                commercial.payment_terms = f"{m.group(1)} J le {m.group(2)}"
-                commercial.payment_due_days = int(m.group(1))
+            fdm = re.search(r"\bmode de reglement\s*:.*?\b(\d{1,3})\s*j(?:ours?)?\s+fdm\s+le\s+(\d{1,2})\b", folded)
+            days = re.search(r"\b(\d{1,3})\s*j(?:ours?)?\s+(?:le\s+)?(\d{1,2})\b", folded)
+            if fdm:
+                commercial.payment_terms = f"{fdm[1]} J FDM le {fdm[2]}"
+                commercial.payment_due_days = int(fdm[1])
+            elif days:
+                commercial.payment_terms = f"{days[1]} J le {days[2]}"
+                commercial.payment_due_days = int(days[1])
         if not commercial.payment_method and re.search(r"\b(?:virement|virements|bank transfer|uberweisung)\b", folded):
             commercial.payment_method = "VIREMENTS" if "virement" in folded else re.search(r"(?:bank transfer|uberweisung)", row.text, flags=re.I).group(0).strip("\\ ").upper()
         if not commercial.payment_method and re.search(r"\breglement\s+par\s+traite\s+directe\b", folded):
             commercial.payment_method = "TRAITE DIRECTE"
+        if not commercial.payment_method and re.search(r"\breglement\s+par\s+lcr\b", folded):
+            commercial.payment_method = "LCR"
+        if not commercial.payment_method and re.search(r"\bmode de reglement\s*:\s*traite acceptee\b", folded):
+            commercial.payment_method = "TRAITE ACCEPTÉE"
         if not commercial.freight_terms and "port franco" in folded:
             commercial.freight_terms = "Port franco"
         if not logistics.delivery_location:

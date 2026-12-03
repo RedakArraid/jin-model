@@ -231,6 +231,68 @@ def _supplement_native_words(page: fitz.Page, page_number: int,
     return result
 
 
+def normalize_native_page_rotation(page: fitz.Page) -> int:
+    """Make native text, vector guides and rendered coordinates agree."""
+    rotation = page.rotation
+    if not rotation or not hasattr(page, "remove_rotation"):
+        return 0
+    flags = fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES
+    matrix = page.rotation_matrix
+    upright = total = 0
+    for block in page.get_text("dict", flags=flags)["blocks"]:
+        for line in block.get("lines", []):
+            size = sum(len(span["text"].strip()) for span in line["spans"])
+            dx, dy = line["dir"]
+            total += size
+            if dx * matrix.a + dy * matrix.c > 0.9:
+                upright += size
+    if not total or upright / total < 0.8:
+        return 0
+    page.remove_rotation()
+    return rotation
+
+
+def recover_native_masthead(page: fitz.Page, words: list[WordToken], cfg: dict) -> WordToken | None:
+    """Corroborate a raster masthead with the responsibility block below it."""
+    from difflib import SequenceMatcher
+    from PIL import Image
+    from .ocr import _tesseract_single
+
+    left = [word for word in words if word.bbox[0] < page.rect.width * 0.30
+            and word.bbox[1] < page.rect.height * 0.28]
+    match = re.search(r"(?im)^responsable\s*:\s*([^\W\d_]+(?:[ -][^\W\d_]+)+)$", words_to_text(left))
+    if not match:
+        return None
+    surname = match[1].split()[-1]
+    if len(surname) < 6:
+        return None
+    for info in page.get_image_info():
+        bounds = fitz.Rect(info["bbox"])
+        if not (bounds.x0 < page.rect.width * 0.1 and bounds.y0 < page.rect.height * 0.06
+                and bounds.y1 < page.rect.height * 0.18):
+            continue
+        bounds.x1 = min(bounds.x1, bounds.x0 + page.rect.width * 0.19)
+        if any((fitz.Rect(word.bbox) & bounds).get_area() > 0 for word in left):
+            continue
+        pix = page.get_pixmap(matrix=fitz.Matrix(4, 4), clip=bounds, colorspace=fitz.csRGB, alpha=False)
+        image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        try:
+            candidate = _tesseract_single(image, 1, {
+                "languages": cfg.get("hybrid_native_ocr_languages", ["fra", "eng"]),
+                "timeout_seconds": 5, "min_word_confidence": 35,
+            }, psm=7)
+        except (RuntimeError, OSError):
+            return None
+        if len(candidate.words) != 1:
+            continue
+        token = candidate.words[0]
+        if SequenceMatcher(None, ascii_fold(token.text).lower(), ascii_fold(surname).lower()).ratio() >= 0.92:
+            return WordToken(
+                text=surname, page=1, bbox=tuple(bounds), confidence=min(token.confidence, 0.9), source="ocr",
+            )
+    return None
+
+
 def extract_native_page(page: fitz.Page, page_number: int, cfg: dict | None = None) -> tuple[str, list[WordToken], float]:
     raw = page.get_text("words")
     words: list[WordToken] = []
