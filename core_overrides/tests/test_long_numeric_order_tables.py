@@ -114,6 +114,22 @@ def test_abbreviated_total_uses_its_own_amount_not_another_column():
     assert not _is_line_table_stop("Article Designation MNT HT")
 
 
+def test_parallel_vat_rates_and_labelled_totals_use_their_own_amounts():
+    po = order()
+    source = page([
+        (700, [("Tx.TVA 1: 20.00 % 2: 5.50 % 3: 10.00 %", 20, 320),
+               ("Prix Total HT__: 635.00", 350, 555)]),
+        (712, [("Mt.HT 635.00", 20, 155), ("Cumul T.V.A.___: 127.00", 350, 555)]),
+        (724, [("Total TTC : 762.00", 350, 555)]),
+    ])
+
+    _strict_text_totals_v48(po, [source], {})
+
+    assert po.totals.total_net == 635
+    assert po.totals.total_vat == 127
+    assert po.totals.total_gross == 762
+
+
 def source_lines(count=6):
     return [LineItem(material_number=f"C{23000+i}", description="UNITE CLIMATE",
                      quantity=2, unit_price=10, line_total=20, page=1,

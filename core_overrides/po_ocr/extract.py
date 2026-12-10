@@ -1847,6 +1847,16 @@ def extract_tax_summaries(rows: list[TextRow], totals: Totals) -> list[TaxSummar
 def enhance_commercial_terms(rows: list[TextRow], commercial: CommercialTerms, logistics: Logistics) -> tuple[CommercialTerms, Logistics]:
     for row in rows:
         folded = ascii_fold(row.text).lower()
+        explicit_lcr = re.fullmatch(
+            r"\s*(\d{1,3})\s+jours?\s+fin\s+de\s+mois\s+par\s+l\s*\.?\s*c\s*\.?\s*r\.?\s*",
+            folded,
+        )
+        if explicit_lcr:
+            if not commercial.payment_terms:
+                commercial.payment_terms = clean_text(row.text)
+                commercial.payment_due_days = int(explicit_lcr.group(1))
+            if not commercial.payment_method:
+                commercial.payment_method = "LCR"
         if not commercial.payment_terms:
             fdm = re.search(r"\bmode de reglement\s*:.*?\b(\d{1,3})\s*j(?:ours?)?\s+fdm\s+le\s+(\d{1,2})\b", folded)
             days = re.search(r"\b(\d{1,3})\s*j(?:ours?)?\s+(?:le\s+)?(\d{1,2})\b", folded)

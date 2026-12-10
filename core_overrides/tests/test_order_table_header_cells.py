@@ -38,6 +38,33 @@ def header(unit_price="P.U."):
                   ("Montant", 495, 525), ("HT", 528, 540)])
 
 
+def test_geometry_preserves_pi_unit_in_price_only_table():
+    source = page([
+        (250, [("CODE", 10, 35), ("REFERENCE", 60, 110), ("DESIGNATION", 150, 220),
+               ("QTE", 360, 378), ("U", 410, 418), ("PU", 470, 485)]),
+        (275, [("008902", 10, 42), ("7716900621", 60, 110), ("Concentré Inibal", 150, 240),
+               ("20", 360, 378), ("PI", 410, 420), ("30.00", 470, 500)]),
+    ])
+
+    lines, _ = _extract_geometry_table_items_v46([source], load_config(None))
+
+    assert len(lines) == 1
+    assert lines[0].uom == "PI"
+    assert (lines[0].quantity, lines[0].unit_price, lines[0].line_total) == (20, 30, 600)
+
+
+def test_core_order_number_excludes_numero_label_and_following_date():
+    source = page([(200, [("COMMANDE", 40, 120), ("Numéro", 150, 205),
+                          ("98441278", 228, 295), ("du", 315, 334),
+                          ("10/12/2026", 355, 430)])])
+    result = order()
+
+    _enhance_strict_order_number_v47(result, [source], load_config(None))
+
+    assert result.purchase_order.number.value == "98441278"
+    assert result.purchase_order.number.evidence.source_text == "98441278"
+
+
 def test_grouped_order_number_keeps_single_spaces_from_the_first_page_title():
     first = page([
         (180, [("Adresse de livraison", 18, 123), ("COMMANDE FOURNISSEUR : 1   016  170", 237, 555)]),

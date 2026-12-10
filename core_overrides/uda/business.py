@@ -1384,7 +1384,7 @@ def _extract_geometry_table_items_v46(pages, config: dict, default_currency: str
             unit_words=[w.text.strip("|[]") for w in row.words if unit_anchor is not None and abs(center(w)-unit_anchor)<max(15,pg.width*0.012)]
             if not unit_words:
                 unit_words=[w.text for w in row.words if qx < center(w) < (px if public_price_words else qp)
-                            and re.fullmatch(r"(?:PCE|PIECE|PCS|EA|UN|U|KG|M|L|TRP)", w.text, re.I)]
+                            and re.fullmatch(r"(?:PCE|PIECE|PI|PCS|EA|UN|U|KG|M|L|TRP)", w.text, re.I)]
             kind=_fee_kind(f"{code} {desc}")
             if kind and re.search(r"\b(?:frais\s+de\s+(?:port|livraison)|shipping|freight)\b",low):
                 kind="shipping"
@@ -4736,6 +4736,51 @@ def _recover_supplier_order_parties(po, pages):
             return
 
 
+def _repair_supplier_street_fragment_from_masthead(po, pages):
+    from po_ocr.address_intelligence import parse_address
+    from po_ocr.extract import all_rows
+    from po_ocr.models import Address
+
+    if not pages or po.supplier.address.postal_code:
+        return po, 0
+    fragment = _fold(po.supplier.name).strip()
+    if len(fragment.split()) < 2:
+        return po, 0
+    page = pages[0]
+    rows = all_rows([page], y_factor=0.50)
+    for index, row in enumerate(rows):
+        if _row_center_safe(row) > page.height * 0.30:
+            break
+        right = [word for word in row.words if word.bbox[0] >= page.width * 0.40]
+        if not right:
+            continue
+        company = right[0].text.strip()
+        if not re.fullmatch(r"[A-Z][A-Z0-9.&'-]*/[A-Z][A-Z0-9.&'-]*", company, re.I):
+            continue
+        if _fold(company) == _fold(po.buyer.name):
+            continue
+        fragments = []
+        for following in rows[index + 1:index + 8]:
+            if following.bbox[1] - row.bbox[1] > page.height * 0.12:
+                break
+            words = [word for word in following.words
+                     if word.bbox[0] >= right[0].bbox[0] - max(12, page.width * 0.025)]
+            if words:
+                fragment_text = " ".join(word.text for word in words)
+                fragments.append(fragment_text)
+                if re.search(r"\b\d{5}\s+[A-Za-zÀ-ÿ]", fragment_text):
+                    break
+        address, _, _ = parse_address(Address(raw_lines=fragments), infer_country=True)
+        street = _fold(address.street or "").strip()
+        if not (address.postal_code and address.city and street
+                and re.search(r"\b" + re.escape(fragment) + r"$", street)):
+            continue
+        po.supplier.name = po.supplier.legal_name = company
+        po.supplier.address = address
+        return po, 1
+    return po, 0
+
+
 def _repair_supplier_from_explicit_header_v5202(po, pages, config: dict):
     """Replace a section heading or table amount mistaken for a supplier name.
 
@@ -7236,6 +7281,18 @@ def _enhance_strict_order_number_v47(po, pages, config: dict):
             add(match.group(1), 11.6, row,
                 "explicit_supplier_order_title_number", selected)
 
+    for row in rows:
+        if _row_center_safe(row) > pg.height * 0.30:
+            break
+        match = re.search(
+            r"\bCOMMANDE\s+NUM[EÉ]RO\s*[:#.-]?\s*([A-Z0-9][A-Z0-9._/-]{3,63})(?=\s|$)",
+            row.text, flags=re.I,
+        )
+        if match:
+            number_word = next((word for word in row.words if word.text == match.group(1)), None)
+            add(match.group(1), 11.2, row, "explicit_order_label", [number_word] if number_word else row.words)
+            break
+
     explicit_patterns=[
         (r"\bCOMMANDE\s+FOURNISSEUR\s*:\s*([A-Za-z0-9][A-Za-z0-9 ._/-]{2,63})", 9.6, "explicit_order_label"),
         (r"\bN\s*[°ºo]?\s+DE\s+COMMANDE\s*[:#.-]?\s*([A-Za-z0-9][A-Za-z0-9._/-]{2,63})", 8.0, "explicit_n_de_commande"),
@@ -9710,6 +9767,26 @@ def _strict_text_totals_v48(po, pages, config: dict, default_currency: str="EUR"
         rows=all_rows([pg],y_factor=0.50)
         for idx,row in enumerate(rows):
             text=" ".join(row.text.split()); low=_fold(text)
+            summary_amount = r"(\d(?:[\d .']*\d)?[,.]\d{2})(?!\d|\s*%)"
+            printed_net = re.search(
+                r"\b(?:prix\s+)?total\s+h\.?\s*t\.?\s*[_:.-]*\s*" + summary_amount,
+                low,
+            )
+            printed_vat = re.search(
+                r"\bcumul\s+t\.?\s*v\.?\s*a\.?\s*[_:.-]*\s*" + summary_amount,
+                low,
+            )
+            if printed_net or printed_vat:
+                if printed_net:
+                    value = parse_number(printed_net.group(1))
+                    if value is not None:
+                        po.totals.total_net = po.totals.subtotal = po.totals.total_before_tax = value
+                if printed_vat:
+                    value = parse_number(printed_vat.group(1))
+                    if value is not None:
+                        po.totals.total_vat = po.totals.total_tax = value
+                po.totals.currency = po.totals.currency or default_currency
+                continue
             abbreviated_net = abbreviated_net_total(text)
             kind=None
             # An explicit ISO currency at the start of a monetary summary row
@@ -10745,6 +10822,9 @@ def enhance_purchase_order_with_native_structure(po, tables, pages, config: dict
     _repair_dual_reference_order_parties(po, pages)
     _recover_supplier_order_parties(po, pages)
     _recover_supplier_fee_order_parties(po, tables, pages)
+    po, parser_diag["supplier_street_fragment_repairs"] = (
+        _repair_supplier_street_fragment_from_masthead(po, pages)
+    )
     _recover_reference_header_order_date(po, pages)
     if parser_diag["selected"] == "tagged_supplier_reference":
         _reconcile_tagged_supplier_order(po, pages, tagged_total)

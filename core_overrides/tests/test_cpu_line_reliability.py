@@ -31,7 +31,7 @@ from po_ocr.extract import (
     all_rows, extract_lines, extract_lines_from_pages, extract_parties,
     extract_multiline_lines_from_pages, extract_totals,
     compact_transaction_header_candidate, verify_compact_header_number,
-    _find_table_header,
+    _find_table_header, enhance_commercial_terms,
 )
 from uda.business import (
     _clean_po_number_v48,
@@ -64,6 +64,7 @@ from uda.business import (
     _repair_native_long_decimal_line_prices_v5170,
     _repair_order_date_delivery_collision_v5170,
     _repair_supplier_from_explicit_header_v5202,
+    _repair_supplier_street_fragment_from_masthead,
     _clear_account_label_mistaken_for_buyer_v5202,
     _clear_date_label_mistaken_for_buyer_v5202,
     _repair_buyer_from_matching_registration_footer_v5202,
@@ -125,6 +126,48 @@ def test_no_cde_column_excludes_depot_and_supplier_codes():
     assert po.purchase_order.number.value == "32011646"
     assert po.purchase_order.number.evidence.source_text == "32011646"
     assert po.purchase_order.number.evidence.extraction_method == "explicit_no_cde_header_cell"
+
+
+def test_supplier_street_fragment_is_replaced_by_complete_opposite_masthead():
+    source = _page([
+        (100, [("SIRET 42472140500019", 20, 150), ("BOSCH/GEMINOX", 260, 360), ("15014220", 370, 430)]),
+        (115, [("16", 260, 270), ("RUE", 275, 300), ("DES", 305, 325), ("ECOLES", 330, 375)]),
+        (130, [("BP", 290, 305), ("1", 310, 315)]),
+        (145, [("29410", 250, 285), ("SAINT", 290, 325), ("THEGONNEC", 330, 400)]),
+        (180, [("COMMANDE", 40, 100), ("du", 315, 330), ("10/12/2026", 350, 420)]),
+    ])
+    po = PurchaseOrderResult(document=DocumentMeta(
+        id="x", filename="x.pdf", extension="pdf", file_size=1, sha256="x",
+        page_count=1, is_pdf=True, processing_timestamp="2026-01-01T00:00:00Z", model_version="test",
+    ))
+    po.buyer.name = "SE ANE ALAIN"
+    po.supplier.name = "DES ECOLES"
+
+    _, changed = _repair_supplier_street_fragment_from_masthead(po, [source])
+
+    assert changed == 1
+    assert po.supplier.name == "BOSCH/GEMINOX"
+    assert po.supplier.address.postal_code == "29410"
+    assert "ECOLES" in po.supplier.address.street
+    assert "10/12/2026" not in str(po.supplier.address)
+
+    po.supplier.name = "AUTRE FOURNISSEUR"
+    po.supplier.address = Address()
+    assert _repair_supplier_street_fragment_from_masthead(po, [source])[1] == 0
+
+
+def test_explicit_lcr_payment_terms_preserve_days_and_method():
+    po = PurchaseOrderResult(document=DocumentMeta(
+        id="x", filename="x.pdf", extension="pdf", file_size=1, sha256="x",
+        page_count=1, is_pdf=True, processing_timestamp="2026-01-01T00:00:00Z", model_version="test",
+    ))
+    source = _page([(700, [("30 jours fin de mois par L.C.R", 20, 240)])])
+
+    commercial, _ = enhance_commercial_terms(all_rows([source]), po.commercial, po.logistics)
+
+    assert commercial.payment_terms == "30 jours fin de mois par L.C.R"
+    assert commercial.payment_due_days == 30
+    assert commercial.payment_method == "LCR"
 
 
 def test_unit_before_quantity_table_reads_lines_and_customer_article_code():

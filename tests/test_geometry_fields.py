@@ -700,6 +700,17 @@ class GeometryFieldTests(unittest.TestCase):
         self.assertEqual(fields["order_number"]["value"], "BC052737")
         self.assertNotEqual(fields["order_number"]["value"], "28/01/26")
 
+    def test_numero_label_is_not_part_of_the_order_identifier(self):
+        doc = fitz.open()
+        page = doc.new_page(width=595, height=842)
+        page.insert_text((40, 80), "COMMANDE Numéro 98441278 du 10/12/2026")
+        data = doc.tobytes()
+        doc.close()
+
+        lines, _ = _extract_first_page_lines(data, "fra+eng+deu")
+        number = extract_geometry_suggestions(lines)["anchored_fields"]["order_number"]
+        self.assertEqual(number["value"], "98441278")
+
     def test_product_tableau_de_commande_is_not_an_order_number_label(self):
         doc = fitz.open()
         page = doc.new_page(width=595, height=842)

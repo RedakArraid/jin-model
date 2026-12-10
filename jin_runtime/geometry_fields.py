@@ -313,6 +313,10 @@ def _explicit_order_number_v3(rows):
             norm = _norm(raw)
             if not norm:
                 continue
+            if not selected and norm in skip_words:
+                if allow_leading_no and norm in {"NO", "N"}:
+                    selected.append(token)
+                continue
             attached_number = re.fullmatch(
                 attached_number_pattern,
                 _deaccent(raw),
@@ -321,10 +325,6 @@ def _explicit_order_number_v3(rows):
             if not selected and attached_number:
                 raw = attached_number.group(1)
                 norm = _norm(raw)
-            if not selected and norm in skip_words:
-                if allow_leading_no and norm in {"NO", "N"}:
-                    selected.append(token)
-                continue
             if norm in stop_words:
                 break
             # A dated continuation heading is not a longer order identifier:
