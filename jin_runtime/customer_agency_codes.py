@@ -548,6 +548,12 @@ def enrich_customer_agency_codes(payload: dict[str, Any]) -> dict[str, Any]:
         return payload
     blocks = _blocks(payload)
     candidates = _explicit_candidates(blocks)
+    supplier_name = (po.get("supplier") or {}).get("name")
+    candidates = [
+        candidate for candidate in candidates
+        if candidate.get("reason") != "explicit_customer_code_label"
+        or not _same_code(supplier_name, candidate["value"])
+    ]
     candidates.extend(_corroborated_candidates(blocks, po, _delivery_tokens(po)))
     candidates.extend(_agency_email_candidates(payload))
     selected = _select(candidates)

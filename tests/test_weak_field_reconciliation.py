@@ -164,6 +164,22 @@ class WeakFieldReconciliationTests(unittest.TestCase):
         self.assertEqual(header["number"]["value"], "674072490")
         self.assertEqual(header["number_original"]["value"], "15 Av du General Pruneau")
 
+    def test_explicit_segmented_order_number_is_not_replaced_by_geometry(self):
+        payload = base_payload()
+        header = payload["business_extractions"]["purchase_order"]["purchase_order"]
+        header["number"] = {
+            "value": "03 - 9261103504",
+            "evidence": {"extraction_method": "explicit_segmented_order_number"},
+        }
+        payload["weak_field_suggestions"]["anchored_fields"]["order_number"] = order_candidate(
+            "LONDULEUR 8750503434"
+        )
+
+        out = reconcile_weak_fields(payload)
+
+        self.assertEqual(out["business_extractions"]["purchase_order"]["purchase_order"]["number"]["value"], "03 - 9261103504")
+        self.assertNotIn("number_original", header)
+
     def test_explicit_order_metadata_replaces_product_reference(self):
         payload = base_payload()
         header = payload["business_extractions"]["purchase_order"]["purchase_order"]

@@ -17,6 +17,7 @@ STRONG_ORDER_NUMBER_METHODS = frozenset({
     "explicit_attached_numero_below_order_title",
     "explicit_order_label",
     "explicit_composite_erp_order_id",
+    "explicit_segmented_order_number",
     "explicit_n_de_commande",
     "inline_transaction_header",
     "spatial_order_number",
@@ -266,6 +267,23 @@ def check_order_number(po: dict[str, Any], suggestions: dict[str, Any]) -> dict[
             evidence = _recover_exact_geometry_location(identifier, evidence, candidates)
         if not (_location_valid(evidence) and source_supported):
             issues.append("ORDER_NUMBER_EVIDENCE_MISSING")
+        if evidence_method.startswith("geometry_explicit_order_"):
+            for line in po.get("lines") or []:
+                if not isinstance(line, dict):
+                    continue
+                if line.get("page") and line.get("page") != evidence.get("page"):
+                    continue
+                description = line.get("description") or line.get("raw_text") or ""
+                references = (line.get("material_number"), line.get("supplier_material_number"),
+                              line.get("customer_material_number"), line.get("article_number"))
+                if _source_contains(identifier, description) and any(
+                    len(normalize_identifier(reference)) >= 5
+                    and normalize_identifier(reference) != identifier
+                    and _source_contains(normalize_identifier(reference), value)
+                    for reference in references if reference
+                ):
+                    issues.append("ORDER_NUMBER_OVERLAPS_PRODUCT_DESCRIPTION")
+                    break
         original = header.get("number_original")
         original_value = original.get("value") if isinstance(original, dict) else original
         original_evidence = original.get("evidence") if isinstance(original, dict) else {}

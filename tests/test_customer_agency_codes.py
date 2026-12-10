@@ -42,6 +42,16 @@ def iserba_payload(*, delivery_code: str | None = "VIU") -> dict:
 
 
 class CustomerAgencyCodeTests(unittest.TestCase):
+    def test_customer_label_echoing_supplier_name_is_not_an_agency_code(self):
+        payload = {
+            "blocks": [{"text": "Code client : BOSCH", "source": {"page": 1}}],
+            "business_extractions": {"purchase_order": {
+                "purchase_order": {}, "supplier": {"name": "BOSCH"},
+            }},
+        }
+        enrich_customer_agency_codes(payload)
+        self.assertNotIn("customer_agency_code", payload)
+
     def test_order_suffix_is_promoted_only_when_corroborated_in_delivery_block(self):
         payload = iserba_payload()
         enrich_customer_agency_codes(payload)

@@ -47,6 +47,13 @@ def normalize_unit(text: str | None) -> str | None:
     return UNIT_MAP.get(key, key)
 
 
+def looks_like_phone_number(value: str) -> bool:
+    """Keep space-grouped purchase order numbers distinct from phone groups."""
+    if re.fullmatch(r"[1-9]\d{0,2}(?: \d{3}){2,3}", value):
+        return False
+    return bool(re.fullmatch(r"\+?\d{1,3}(?:[ .-]\d{2,4}){2,}", value))
+
+
 def parse_number(value: str | int | float | None) -> float | None:
     if value is None:
         return None

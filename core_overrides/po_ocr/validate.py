@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date
 
 from .models import PurchaseOrderResult
+from .normalize import looks_like_phone_number
 
 
 def _close(a: float, b: float, abs_tol: float, rel_tol: float) -> bool:
@@ -28,8 +29,7 @@ def _valid_po_number_type(value: str | None) -> bool:
     if not text or "@" in text or ":" in text: return False
     if any(x in low for x in ("code fournisseur","supplier code","vendor code","telephone","tel ","fax","telecopie","tva","siret","iban","total","poids","volume")):
         return False
-    if re.fullmatch(r"\+?\d{1,3}(?:[ .-]\d{2,4}){2,}",text): return False
-    if re.fullmatch(r"(?:\d{2}[ .-]){4,}\d{2}",text): return False
+    if looks_like_phone_number(text): return False
     # Alpha-only order identifiers exist in some ERPs; semantic rejection focuses on
     # role/type contamination rather than an arbitrary digit quota.
     if not any(ch.isalnum() for ch in text): return False

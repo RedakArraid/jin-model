@@ -67,6 +67,18 @@ class GeometryFieldTests(unittest.TestCase):
         ]])
         self.assertIsNone(_explicit_order_number_v3(rows))
 
+    def test_product_command_is_not_an_order_number_label(self):
+        for description in ("PANNEAU COMMANDE LONDULEUR 8750503434", "PANNEAU DE COMMANDE LONDULEUR 8750503434"):
+            with self.subTest(description=description):
+                with fitz.open() as doc:
+                    page = doc.new_page(width=595, height=842)
+                    page.insert_text((40, 100), "BON DE COMMANDE D'ACHAT")
+                    page.insert_text((40, 120), "N 03 - 9261103504")
+                    page.insert_text((40, 420), f"8750503434 - {description} 3 UN 95.0000")
+                    lines, _ = _extract_first_page_lines(doc.tobytes(), "fra+eng+deu")
+                candidate = _explicit_order_number_v3(visual_lines(lines))
+                self.assertTrue(candidate is None or candidate["value"] != "LONDULEUR 8750503434")
+
     @staticmethod
     def make_pdf() -> bytes:
         doc = fitz.open()
@@ -710,6 +722,30 @@ class GeometryFieldTests(unittest.TestCase):
         lines, _ = _extract_first_page_lines(data, "fra+eng+deu")
         fields = extract_geometry_suggestions(lines)["anchored_fields"]
         self.assertNotIn("order_number", fields)
+
+    def test_scanned_supplier_heading_outranks_customer_order_in_product_note(self):
+        def token(text, box):
+            return {"text": text, "bbox": box, "page_width": 595, "page_height": 842}
+
+        rows = visual_lines([[
+            token("FOURNISSEUR", (378, 127, 457, 136)),
+            token("N°", (514, 127, 525, 136)),
+            token("16", (530, 127, 541, 136)),
+            token("532", (545, 127, 562, 136)),
+            token("[commanoe", (305, 120, 373, 151)),
+            token("COMBUSTIBLES", (99, 493, 161, 499)),
+            token("/", (164, 493, 166, 499)),
+            token("commande", (169, 493, 208, 499)),
+            token("client", (211, 493, 230, 499)),
+            token("165321000", (233, 493, 276, 499)),
+        ]])
+        number = _explicit_order_number_v3(rows)
+        self.assertEqual(number["value"], "16 532")
+        self.assertEqual(number["bbox"], [891, 151, 945, 162])
+
+        self.assertIsNone(_explicit_order_number_v3([rows[-1]]))
+        without_title = visual_lines([[token for token in rows[0]["tokens"] if "commanoe" not in token["text"]]])
+        self.assertIsNone(_explicit_order_number_v3(without_title))
 
     def test_product_note_sur_commande_does_not_override_piece_table_number(self):
         doc = fitz.open()

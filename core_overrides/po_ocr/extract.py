@@ -1862,6 +1862,8 @@ def enhance_commercial_terms(rows: list[TextRow], commercial: CommercialTerms, l
             commercial.payment_method = "TRAITE DIRECTE"
         if not commercial.payment_method and re.search(r"\breglement\s+par\s+lcr\b", folded):
             commercial.payment_method = "LCR"
+        if not commercial.payment_method and re.search(r"\breglement\s+par\s+cheque\b", folded):
+            commercial.payment_method = "CHÈQUE"
         if not commercial.payment_method and re.search(r"\bmode de reglement\s*:\s*traite acceptee\b", folded):
             commercial.payment_method = "TRAITE ACCEPTÉE"
         if not commercial.freight_terms and "port franco" in folded:

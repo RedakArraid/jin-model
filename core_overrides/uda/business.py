@@ -564,7 +564,7 @@ def _enhance_inline_transaction_header_v46(po, pages, config: dict):
             for rr in rows[idx+1:idx+4]:
                 left=" ".join(w.text for w in rr.words if w.bbox[2]<right_boundary).strip(" *:-")
                 if not left: continue
-                if len(left)<=80 and not re.search(r"\b(?:date|livraison|tel|fax)\b",_fold(left)):
+                if len(left)<=80 and re.search(r"\d", left) and not re.search(r"\b(?:date|livraison|tel|fax)\b",_fold(left)):
                     po.purchase_order.internal_number=_make_spatial_field(left,pg.page,rr.bbox,method="below_label_internal_reference",confidence=0.96)
                     break
             if po.purchase_order.internal_number.value: break
@@ -788,6 +788,12 @@ def _extract_geometry_table_items_v46(pages, config: dict, default_currency: str
     min_digits=int(cfg.get("geometry_table_min_material_digits", 5))
     max_mat=int(cfg.get("geometry_table_max_material_chars", 30))
     stop_terms=tuple(_fold(x) for x in cfg.get("geometry_table_stop_terms", ["total ht","total net","total ttc","montant ht :"]))
+    money = r"(?:\d{1,3}(?:\s\d{3})+|\d+)[,.]\d{2}"
+    purchase_price_row = re.compile(
+        rf"(?P<ref>\d{{8,13}})\s+(?P<description>.+?)\s+(?P<qty>\d+[,.]\d{{2}})\s+"
+        rf"(?P<gross>{money})\s+(?P<first>\d{{1,3}},\d{{2}})\s+(?P<second>\d{{1,3}},\d{{2}})\s+"
+        rf"(?P<net>{money})\s+(?P<amount>{money})$"
+    )
 
     def center(w): return (w.bbox[0]+w.bbox[2])/2
     def header_token(text):
@@ -811,12 +817,56 @@ def _extract_geometry_table_items_v46(pages, config: dict, default_currency: str
         raw=" ".join(numeric_token(w.text) or w.text for w in ws).strip()
         return parse_number(raw)
 
+    scanned_headers = {}
+    for candidate_page in pages:
+        if candidate_page.source_type != "scan_ocr":
+            continue
+        candidate_rows = all_rows([candidate_page], y_factor=0.50)
+        for candidate_row in candidate_rows:
+            header_words = candidate_row.words
+            names = [header_token(word.text) for word in header_words]
+            description_header = next((word for word in header_words
+                                       if header_token(word.text) in {"designation", "description"}), None)
+            if not (description_header and any(name in {"qte", "quantite"} for name in names)
+                    and any(name in {"prix", "unitaire", "pu"} for name in names)
+                    and any(name in {"montant", "total"} for name in names)):
+                continue
+            nearby = [word for other in candidate_rows
+                      if abs(_row_center_safe(other) - _row_center_safe(candidate_row)) <= candidate_page.height * 0.02
+                      for word in other.words]
+            customer_header = next((word for word in nearby if header_token(word.text) == "notre"
+                                    and center(word) < center(description_header)), None)
+            supplier_header = next((word for word in nearby if header_token(word.text) == "reference"
+                                    and center(description_header) < center(word)
+                                    and center(word) < candidate_page.width * 0.70), None)
+            if not customer_header or not supplier_header:
+                continue
+            verified = any(header_token(word.text) == "fournisseur"
+                           and abs(center(word) - center(supplier_header)) <= candidate_page.width * 0.08
+                           for word in nearby)
+            scanned_headers[candidate_page.page] = {
+                "supplier_left": supplier_header.bbox[0] - candidate_page.width * 0.045,
+                "supplier_center": center(supplier_header),
+                "supplier_ratio": center(supplier_header) / candidate_page.width,
+                "description_ratio": center(description_header) / candidate_page.width,
+                "verified": verified,
+            }
+            break
+    scanned_headers = {
+        page_number: header for page_number, header in scanned_headers.items()
+        if any(other["verified"]
+               and abs(header["supplier_ratio"] - other["supplier_ratio"]) <= 0.04
+               and abs(header["description_ratio"] - other["description_ratio"]) <= 0.04
+               for other in scanned_headers.values())
+    }
+
     previous_anchors = None
     previous_page_number = None
     previous_table_anchors = None
     previous_table_height = 0
     for pg in pages:
         rows=all_rows([pg], y_factor=0.50)
+        scanned_owned_header = scanned_headers.get(pg.page)
         typed_header = _find_table_header(rows, min_terms)
         typed_columns = {}
         typed_regions = {}
@@ -990,9 +1040,18 @@ def _extract_geometry_table_items_v46(pages, config: dict, default_currency: str
             r"reference nombre designation quantite prix h\.?\s*t\.? montant",
             _fold(rows[header_idx].text),
         ))
+        purchase_price_layout = header_idx >= 0 and bool(re.fullmatch(
+            r"ref\.? article designation (?:qte|quantite) prix achat remise prix ht montant(?: ht)?",
+            _fold(rows[header_idx].text),
+        ))
+        purchase_continuation = None
         for row_index in range(header_idx + 1, len(rows)):
             row = rows[row_index]
             low=_fold(row.text)
+            if row is purchase_continuation:
+                continue
+            if re.match(r"^commande a nous confirmer\b", low):
+                break
             if slash_reference_layout and re.fullmatch(r"soit\s*:\s*\d+(?:[,.]\d+)?", low):
                 continue
             if typed_columns and _is_line_table_stop(low):
@@ -1006,7 +1065,35 @@ def _extract_geometry_table_items_v46(pages, config: dict, default_currency: str
                 break
             if _row_center_safe(row)>table_bottom:
                 break
-            if typed_columns and not _fee_kind(low):
+            purchase = purchase_price_row.fullmatch(row.text) if purchase_price_layout else None
+            if purchase and len(row.words) > 1:
+                qty = float(purchase["qty"].replace(",", "."))
+                gross, net, amount = (_parse_native_decimal(purchase[key]) for key in ("gross", "net", "amount"))
+                if None not in (gross, net, amount) and qty > 0 and abs(qty * net - amount) <= 0.01 + qty * 0.005:
+                    description = purchase["description"]
+                    reference = purchase["ref"]
+                    raw = row.text
+                    if row_index + 1 < len(rows):
+                        following = rows[row_index + 1]
+                        gap = following.bbox[1] - row.bbox[3]
+                        if (-2 <= gap <= row.bbox[3] - row.bbox[1]
+                                and abs(following.bbox[0] - row.words[1].bbox[0]) < 22
+                                and following.bbox[2] < qx
+                                and not re.match(r"^(?:commande|total|remises?|livraison)\b", _fold(following.text))):
+                            description = f"{description} {following.text}"
+                            raw = f"{raw} | {following.text}"
+                            purchase_continuation = following
+                    current = LineItem(
+                        line_number=str(len(items) + 1), material_number=reference, article_number=reference,
+                        supplier_material_number=reference, description=description, quantity=qty, ordered_quantity=qty,
+                        gross_unit_price=gross, unit_price=net, net_unit_price=net, line_total=amount,
+                        line_net_amount=amount, currency=default_currency, raw_text=raw,
+                        page=pg.page, bbox=row.bbox, confidence=row.confidence * 0.99,
+                    )
+                    _apply_printed_public_price_discount(current, f"Remises : {purchase['first']} + {purchase['second']}")
+                    items.append(current)
+                    continue
+            if typed_columns and not scanned_owned_header and not _fee_kind(low):
                 # Explicit ownership beats the old first-code-from-the-left
                 # heuristic. Read the complete cells, including references
                 # printed after the description and grouped numeric codes.
@@ -1147,6 +1234,11 @@ def _extract_geometry_table_items_v46(pages, config: dict, default_currency: str
                         r"reserve\s+de\s+propriete\b|conditions\s+generales\b|notre\s+droit\b|\*)",
                         folded_cont,
                     ))
+                    if scanned_owned_header and re.match(
+                        r"^(?:ligne\s+\d+|id\s*\.?\s*cee\b|port\s+poids\b|code\s+gencod\b)",
+                        folded_cont,
+                    ):
+                        continue
                     # A section heading for the *next* customer order is not
                     # a wrapped designation of the preceding product.  Reset
                     # the continuation owner so a wrapped heading suffix on
@@ -1202,6 +1294,15 @@ def _extract_geometry_table_items_v46(pages, config: dict, default_currency: str
             secondary=None
             secondary_words=[]
             barcode_word=None
+            owned_supplier_word = None
+            if scanned_owned_header:
+                supplier_limit = (scanned_owned_header["supplier_center"] + qx) / 2
+                owned_candidates = [word for word in left if word is not code_word
+                                    and scanned_owned_header["supplier_left"] <= center(word) < supplier_limit
+                                    and re.fullmatch(r"[A-Za-z0-9._/-]{4,30}", word.text.strip())
+                                    and any(char.isdigit() for char in word.text)]
+                if len(owned_candidates) == 1:
+                    owned_supplier_word = owned_candidates[0]
             if sec_x is None:
                 barcode_candidates=[w for w in left if w is not code_word
                                     and center(code_word)<center(w)<desc_x
@@ -1264,7 +1365,7 @@ def _extract_geometry_table_items_v46(pages, config: dict, default_currency: str
                 # "Nombre" (pack count) lies between Ref Four and Designation.
                 # Do not prepend "1 PCE" to the product name.
                 row_desc_start = max(row_desc_start, desc_x - max(8.0, pg.width * 0.012))
-            desc_words=[w.text for w in left if w is not code_word and w is not barcode_word and id(w) not in secondary_word_ids and id(w) not in public_price_ids and (sec_x is None or center(w)>=row_desc_start)
+            desc_words=[w.text for w in left if w is not code_word and w is not barcode_word and w is not owned_supplier_word and id(w) not in secondary_word_ids and id(w) not in public_price_ids and (sec_x is None or center(w)>=row_desc_start)
                         and (unit_anchor is None or center(w)<unit_anchor-15)
                         and (auxiliary_start is None or center(w)<auxiliary_start)
                         and (desc_family_boundary is None or center(w)<desc_family_boundary)]
@@ -1343,6 +1444,11 @@ def _extract_geometry_table_items_v46(pages, config: dict, default_currency: str
             customer_reference=(
                 code if secondary_is_customer_left or secondary_is_supplier_right else secondary
             )
+            if scanned_owned_header:
+                customer_reference = code
+                supplier_reference = owned_supplier_word.text.strip() if owned_supplier_word else None
+                if supplier_reference:
+                    desc = re.sub(r"^" + re.escape(supplier_reference) + r"\s*\|\s*", "", desc, flags=re.I)
             wrapped_reference = None
             reference_row = rows[row_index + 1] if row_index + 1 < len(rows) else None
             if pack_prefix and reference_row and abs(reference_row.bbox[0] - code_word.bbox[0]) <= 4:
@@ -4527,7 +4633,8 @@ def _recover_supplier_order_parties(po, pages):
     if contact and issuer and _company_name_quality_v48(contact[1].strip()) >= 0.62:
         po.buyer.contact.name = contact[1].strip()
 
-    if not _bad_party_name(po.supplier.name) and po.supplier.address.postal_code:
+    supplier_site_as_name = _fold(po.supplier.name).startswith("etablissement de ")
+    if not _bad_party_name(po.supplier.name) and po.supplier.address.postal_code and not supplier_site_as_name:
         return
     rows = all_rows([page], y_factor=0.42)
     for index, row in enumerate(rows):
@@ -4536,7 +4643,8 @@ def _recover_supplier_order_parties(po, pages):
         # The right-hand addressee starts beside the delivery label or beside
         # the known delivery site on the immediately following row.
         right = [word for word in row.words if word.bbox[0] > page.width * 0.43]
-        if not right and index + 1 < len(rows) and ship_name:
+        right_text = _fold(" ".join(word.text for word in right))
+        if (not right or right_text.startswith("commande fournisseur")) and index + 1 < len(rows) and ship_name:
             following = rows[index + 1]
             split = page.width * 0.43
             left = " ".join(word.text for word in following.words if word.bbox[0] <= split)
@@ -4555,12 +4663,22 @@ def _recover_supplier_order_parties(po, pages):
         if len(fragments) < 2:
             continue
         address, _, _ = parse_address(Address(raw_lines=fragments[:3]), infer_country=True)
-        if address.street and address.postal_code and address.city:
+        if (address.street or address.cs or address.po_box or address.tsa) and address.postal_code and address.city:
             po.supplier.name = po.supplier.legal_name = name
             po.supplier.address = address
             fax = re.sub(r"\D", "", po.supplier.fax or "")
             if fax and fax in re.sub(r"\D", "", po.buyer.vat_number or ""):
                 po.supplier.fax = po.supplier.contact.fax = None
+            supplier_phone = re.sub(r"\D", "", po.supplier.contact.phone or po.supplier.phone or "")
+            buyer_phones = [po.buyer.contact.phone, po.buyer.phone]
+            explicit_buyer_phone = re.search(
+                r"(?im)\bacheteur\s*:[^\n]*?\bt[ée]l\.?\s*:?\s*([+\d][\d .-]{7,})",
+                page.text,
+            )
+            if explicit_buyer_phone:
+                buyer_phones.append(explicit_buyer_phone[1])
+            if supplier_phone and supplier_phone in {re.sub(r"\D", "", phone or "") for phone in buyer_phones}:
+                po.supplier.phone = po.supplier.contact.phone = None
             for fragment in fragments[2:]:
                 phone = re.match(r"(?i)^t[ée]l\.?\s*:\s*([+\d .-]+)", fragment)
                 printed_fax = re.search(r"(?i)(?:^|/)\s*fax\s*:\s*([+\d .-]+)", fragment)
@@ -6731,6 +6849,7 @@ def _enhance_parties_zone_v2(po, pages, config: dict):
 def _is_invalid_po_number_v47(value: str | None) -> bool:
     """Reject obvious role/phone/email contamination before a PO number is trusted."""
     import re
+    from po_ocr.normalize import looks_like_phone_number
     text=" ".join(str(value or "").split()).strip()
     low=_fold(text)
     if not text:
@@ -6756,9 +6875,7 @@ def _is_invalid_po_number_v47(value: str | None) -> bool:
         return True
     # Phone/fax punctuation is never accepted as an order identifier. Pure numeric PO
     # numbers remain valid because many procurement systems use 8-12 digits.
-    if re.fullmatch(r"\+?\d{1,3}(?:[ .-]\d{2,4}){2,}", text):
-        return True
-    if re.fullmatch(r"(?:\d{2}[ .-]){4,}\d{2}", text):
+    if looks_like_phone_number(text):
         return True
     digits=sum(ch.isdigit() for ch in text)
     if digits < 2 or len(text) > 64:
@@ -7073,6 +7190,7 @@ def _enhance_strict_order_number_v47(po, pages, config: dict):
                 "explicit_supplier_order_title_number", selected)
 
     explicit_patterns=[
+        (r"\bCOMMANDE\s+FOURNISSEUR\s*:\s*([A-Za-z0-9][A-Za-z0-9 ._/-]{2,63})", 9.6, "explicit_order_label"),
         (r"\bN\s*[°ºo]?\s+DE\s+COMMANDE\s*[:#.-]?\s*([A-Za-z0-9][A-Za-z0-9._/-]{2,63})", 8.0, "explicit_n_de_commande"),
         (r"\b(?:BON\s+DE\s+COMMANDE|PURCHASE\s+ORDER)\s*(?:N\s*[°ºo]?|NO|#)?\s*[:#.-]?\s*([A-Za-z0-9][A-Za-z0-9 ._/-]{2,63})", 9.6, "explicit_order_label"),
         (r"\bCOMMANDE\s*(?:N\s*[°ºo]?|NO|#)?\s*[:#.-]?\s*([A-Za-z0-9][A-Za-z0-9 ._/-]{2,63})", 7.2, "explicit_order_label"),
@@ -10079,7 +10197,7 @@ def _coherent_source_subset_rejection(lines, hypotheses, total_fit):
 
     def coherent(line):
         values = (line.quantity, line.unit_price, line.line_total)
-        if not line.page or not line.bbox or any(value is None for value in values):
+        if not line.page or (not line.bbox and not line.raw_text) or any(value is None for value in values):
             return False
         if not all(math.isfinite(float(value)) for value in values):
             return False
@@ -10091,6 +10209,14 @@ def _coherent_source_subset_rejection(lines, hypotheses, total_fit):
     def same_source(left, right):
         if left.page != right.page:
             return False
+        if not left.bbox or not right.bbox:
+            left_row = " ".join(str(left.raw_text or "").split(" | ", 1)[0].split())
+            right_row = " ".join(str(right.raw_text or "").split(" | ", 1)[0].split())
+            if not left_row or left_row != right_row:
+                return False
+            return all(abs(float(a) - float(b)) <= max(0.02, abs(float(a)) * 0.001)
+                       for a, b in zip((left.quantity, left.unit_price, left.line_total),
+                                       (right.quantity, right.unit_price, right.line_total)))
         # The start of the source row is stable even if a wrapped description
         # expands one parser's evidence rectangle below the numeric baseline.
         tolerance = min(4.0, max(1.0, min(left.bbox[3] - left.bbox[1], right.bbox[3] - right.bbox[1]) * 0.3))

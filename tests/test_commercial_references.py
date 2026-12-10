@@ -103,6 +103,21 @@ class CommercialReferenceTests(unittest.TestCase):
         self.assertEqual(po["quote_references"][0]["line_numbers"], [])
         self.assertNotIn("quote_numbers", po["lines"][0])
 
+    def test_supplier_name_before_offer_reference_is_not_the_quote_number(self):
+        payload = {
+            "pages": [{"page": 1, "text": "OFFRE ELM DPI-011226-0904"}],
+            "business_extractions": {"purchase_order": {
+                "purchase_order": {"quote_number": {"value": "ELM"}},
+                "lines": [{"line_number": "1", "material_number": "7716050071"}],
+            }},
+        }
+
+        po = enrich_commercial_references(payload)["business_extractions"]["purchase_order"]
+
+        self.assertEqual(po["purchase_order"]["quote_number"]["value"], "DPI-011226-0904")
+        self.assertEqual(po["quote_references"][0]["scope"], "document")
+        self.assertNotIn("quote_number", po["lines"][0])
+
     def test_several_numbers_after_one_explicit_label_are_preserved(self):
         payload = {
             "document": {"primary_document_type": "purchase_order"},

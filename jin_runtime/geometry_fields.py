@@ -548,6 +548,36 @@ def _explicit_order_number_v3(rows):
             return candidate
 
     for row in rows:
+        tokens = row["tokens"]
+        norms = row["norms"]
+        if norms[:1] in (["COMMANDE"], ["COMMANOE"]):
+            tokens = tokens[1:]
+            norms = norms[1:]
+        if len(tokens) != 4 or norms[:2] != ["FOURNISSEUR", "N"]:
+            continue
+        page_width = float(tokens[0].get("page_width") or 0)
+        page_height = float(tokens[0].get("page_height") or 0)
+        if not (page_width and page_height and row["cy"] < page_height * 0.30
+                and tokens[0]["bbox"][0] > page_width * 0.50
+                and tokens[1]["bbox"][0] > page_width * 0.75
+                and re.fullmatch(r"\d{1,3}", tokens[2]["text"].strip())
+                and re.fullmatch(r"\d{3}", tokens[3]["text"].strip())):
+            continue
+        title_present = any(
+            _norm(token["text"]) in {"COMMANDE", "COMMANOE"}
+            and 0 <= tokens[0]["bbox"][0] - token["bbox"][2] <= page_width * 0.08
+            and token["bbox"][1] <= row["cy"] <= token["bbox"][3]
+            for other in rows for token in other["tokens"]
+        )
+        if not title_present:
+            continue
+        value = " ".join(token["text"].strip() for token in tokens[2:])
+        return _field(value, _union_bbox_v3(tokens[2:]), tokens[2], 0.995) | {
+            "source": "geometry_explicit_order_label_v3",
+            "source_text": value,
+        }
+
+    for row in rows:
         # Instructions to repeat an order reference are not label/value cells.
         # Otherwise REFERENCE COMMANDE COMPLETE can consume the reception
         # hours underneath, even though their text is perfectly source-backed.
@@ -569,6 +599,9 @@ def _explicit_order_number_v3(rows):
             has_number_marker = any(norm in {"N", "NO", "NUMERO"} for norm in nearby)
             previous_norms = row["norms"][max(0, command_index - 2) : command_index]
             next_norms = row["norms"][command_index + 1 : command_index + 4]
+            if (next_norms[:1] == ["CLIENT"] and command_index > 0
+                    and row["tokens"][command_index - 1]["text"].strip() == "/"):
+                continue
             if "CLIENT" in next_norms and any(
                 norm in {"LA", "UNE", "CETTE", "VOTRE", "NOTRE", "POUR"}
                 for norm in previous_norms
@@ -576,7 +609,8 @@ def _explicit_order_number_v3(rows):
                 # A product note such as ``pour la commande client n° ...``
                 # carries a downstream reference, not this document's PO ID.
                 continue
-            if command_index >= 2 and row["norms"][command_index - 1] == "DE" and row["norms"][command_index - 2] in {
+            product_context = previous_norms[:-1] if previous_norms[-1:] == ["DE"] else previous_norms
+            if product_context and product_context[-1] in {
                 "BOITIER", "CARTE", "COFFRET", "MODULE", "PANNEAU", "TABLEAU",
             }:
                 # Product descriptions such as ``TABLEAU DE COMMANDE`` are not

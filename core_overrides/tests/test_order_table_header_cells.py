@@ -10,7 +10,8 @@ from po_ocr.address_intelligence import parse_address
 from po_ocr.address_roles import formatted_address, recover_registration_party_blocks, recover_explicit_role_blocks
 from uda.business import (
     _extract_geometry_table_items_v46, _enhance_requested_delivery_date_v5169,
-    _enhance_strict_order_number_v47,
+    _enhance_strict_order_number_v47, _is_invalid_po_number_v47,
+    enhance_purchase_order_with_native_structure,
 )
 from uda.material_references import recover_material_references_from_descriptions
 
@@ -35,6 +36,95 @@ def header(unit_price="P.U."):
     return (260, [("Reference", 16, 70), ("Designation", 92, 152),
                   ("Quantite", 355, 390), (unit_price, 420, 440), ("HT", 443, 458),
                   ("Montant", 495, 525), ("HT", 528, 540)])
+
+
+def test_grouped_order_number_keeps_single_spaces_from_the_first_page_title():
+    first = page([
+        (180, [("Adresse de livraison", 18, 123), ("COMMANDE FOURNISSEUR : 1   016  170", 237, 555)]),
+        (210, [("HVAC DISTRIBUTION -MONTRABE", 18, 190), ("BOSCH", 290, 330)]),
+        (224, [("11 Rue de l'Europe", 18, 135), ("ÉTABLISSEMENT DE SAINT-THEGONNEC", 290, 516)]),
+        (238, [("31850 MONTRABE", 18, 135), ("CS 80001", 290, 343)]),
+        (252, [("29410 ST THEGONNEC", 290, 455)]),
+        (266, [("FRANCE", 290, 335)]),
+        (300, [("Acheteur : LAGRAVERE Nicolas - Tél 06.26.15.06.29", 18, 400)]),
+    ])
+    following = page([
+        (200, [("BOSCH N° Cde : 1 016 170 / MONTRABE", 18, 409), ("Date : 09/11/2026", 439, 585)]),
+    ], number=2)
+    result = order()
+    result.ship_to.name = "HVAC DISTRIBUTION -MONTRABE"
+    result.supplier.name = "ÉTABLISSEMENT DE SAINT-THEGONNEC"
+    result.supplier.address.postal_code = "29410"
+    result.supplier.contact.phone = "06.26.15.06.29"
+    config = load_config()
+    config["addresses"]["verification"]["enabled"] = False
+    result = enhance_purchase_order_with_native_structure(result, [], [first, following], config)
+    assert result.purchase_order.number.value == "1 016 170"
+    assert not any("invalid semantic type" in error for error in result.validation.errors)
+    assert result.purchase_order.number.evidence.page == 1
+    assert result.supplier.name == "BOSCH"
+    assert result.supplier.address.cs == "CS 80001"
+    assert result.supplier.contact.phone is None
+    assert _is_invalid_po_number_v47("05 34 57 58 02")
+    assert _is_invalid_po_number_v47("+33 534 575 802")
+
+
+def test_purchase_price_table_keeps_stacked_designation_and_two_discounts():
+    source = page([
+        (488, [("Réf.", 29, 46), ("article", 49, 75), ("Désignation", 197, 250), ("Qte", 364, 379),
+               ("Prix", 393, 409), ("achat", 411, 432), ("Remise", 443, 475),
+               ("Prix", 491, 508), ("HT", 510, 523), ("Montant", 536, 572)]),
+        (526, [("7733701564", 18, 57), ("Climate 3000i - CL3000iUW26E", 96, 210),
+               ("11.00", 363, 383), ("114,57", 401, 426), ("5,00", 441, 454), ("3,00", 465, 478),
+               ("105,58", 499, 525), ("1", 545, 550), ("161,34", 552, 576)]),
+        (539, [("PAC Air/Air - U.Int. mono/multi - Climate 3000i - CL3000iUW26E - 2,6k", 102, 352)]),
+        (575, [("COMMANDE A NOUS CONFIRMER CHIFFREE PAR RETOUR MAIL", 96, 390)]),
+    ])
+    lines, charges = _extract_geometry_table_items_v46([source], load_config())
+    line, = lines
+    assert not charges
+    assert line.supplier_material_number == "7733701564"
+    assert line.description.endswith("CL3000iUW26E - 2,6k")
+    assert "CONFIRMER" not in line.description
+    assert (line.gross_unit_price, line.discount_percent, line.net_unit_price, line.line_total) == (
+        114.57, 7.85, 105.58, 1161.34,
+    )
+    assert line.notes == ["Remises : 5,00 + 3,00"]
+
+
+def test_scanned_dual_reference_table_preserves_each_printed_column_across_pages():
+    def heading(y, include_supplier):
+        return [
+            (y, [("Notre", 45, 66), ("Désignation", 170, 210), ("Référence", 315, 350),
+                 ("Qté", 394, 410), ("UA", 440, 450), ("Prix", 465, 480),
+                 ("Unitaire", 481, 505), ("Montant", 520, 545)]),
+            (y + 13, [("Référence", 39, 70)] + ([("Fournisseur", 315, 355)] if include_supplier else [])),
+        ]
+
+    first = page([*heading(250, False),
+                  (300, [("342660002505", 27, 80), ("capot volet", 100, 160),
+                         ("7747030067", 300, 345), ("1,000", 395, 415),
+                         ("PIECE", 438, 457), ("22,80", 480, 500), ("22,80", 525, 545)])])
+    second = page([*heading(250, True),
+                   (300, [("342660002505", 27, 80), ("7747007982 - Sonde chaudière", 100, 250),
+                          ("342660002505", 300, 350), ("1,000", 395, 415),
+                          ("PIECE", 438, 457), ("17,10", 480, 500), ("17,10", 525, 545)]),
+                   (340, [("342660000135", 27, 80), ("7746900557 pompe", 100, 200),
+                          ("IPCOMP19", 300, 345), ("1,000", 395, 415),
+                          ("PIECE", 438, 457), ("243,39", 480, 500), ("243,39", 525, 545)])], 2)
+    first.source_type = second.source_type = "scan_ocr"
+
+    lines, charges = _extract_geometry_table_items_v46([first, second], load_config())
+
+    assert not charges
+    assert [(line.customer_material_number, line.supplier_material_number, line.quantity, line.line_total)
+            for line in lines] == [
+        ("342660002505", "7747030067", 1, 22.8),
+        ("342660002505", "342660002505", 1, 17.1),
+        ("342660000135", "IPCOMP19", 1, 243.39),
+    ]
+    assert "7747007982" in lines[1].description
+    assert "7746900557" in lines[2].description
 
 
 @pytest.mark.parametrize("unit_price", ["P.U.", "P.U", "PU"])

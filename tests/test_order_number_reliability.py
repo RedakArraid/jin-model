@@ -161,6 +161,27 @@ class OrderNumberReliabilityTests(unittest.TestCase):
         result = check_order_number(payload, {})
         self.assertIn("ORDER_NUMBER_REPLACED_DIFFERENT_CORE_VALUE", result["issues"])
 
+    def test_geometry_order_number_from_product_description_requires_review(self):
+        payload = order("LONDULEUR 8750503434", "LONDULEUR 8750503434")
+        payload["purchase_order"]["number"]["evidence"]["extraction_method"] = "geometry_explicit_order_label_v3"
+        payload["purchase_order"]["number_original"] = {
+            "value": "03 - 9261103504",
+            "evidence": {"extraction_method": "explicit_segmented_order_number"},
+        }
+        payload["lines"] = [{"page": 1, "material_number": "8750503434",
+                             "description": "PANNEAU COMMANDE LONDULEUR 8750503434"}]
+        result = check_order_number(payload, {})
+        self.assertIn("ORDER_NUMBER_OVERLAPS_PRODUCT_DESCRIPTION", result["issues"])
+        self.assertIn("ORDER_NUMBER_REPLACED_DIFFERENT_CORE_VALUE", result["issues"])
+        self.assertEqual(result["status"], "REVIEW_REQUIRED")
+
+    def test_product_reference_equal_to_order_number_is_not_a_description_conflict(self):
+        payload = order("8750503434", "8750503434")
+        payload["purchase_order"]["number"]["evidence"]["extraction_method"] = "geometry_explicit_order_label_v3"
+        payload["lines"] = [{"page": 1, "material_number": "8750503434",
+                             "description": "PANNEAU COMMANDE 8750503434"}]
+        self.assertNotIn("ORDER_NUMBER_OVERLAPS_PRODUCT_DESCRIPTION", check_order_number(payload, {})["issues"])
+
     def test_explicit_geometry_can_replace_a_known_weak_core_candidate(self):
         payload = order("A2601121", "N\u00b0 Commande A2601121")
         payload["purchase_order"]["number"]["warnings"] = [

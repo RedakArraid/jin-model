@@ -129,6 +129,21 @@ def test_shape_scores_cannot_prefer_subset_of_same_coherent_source_rows():
     assert rejection["missing_source_rows"] == 3
 
 
+def test_source_text_can_match_subset_without_geometry():
+    complete = source_lines()
+    for index, line in enumerate(complete):
+        line.raw_text = f"C{23000 + index} UNITE CLIMATE 2 10,00 20,00"
+    subset = [line.model_copy(deep=True) for line in complete[:3]]
+    for line in subset:
+        line.bbox = None
+    rejection = _coherent_source_subset_rejection(subset, [("geometry", complete, [], 0)], {})
+    assert rejection["reason"] == "partial_coverage_vs_coherent_source_rows"
+    assert rejection["missing_source_rows"] == 3
+
+    subset[0].raw_text = "UNRELATED 2 10,00 20,00"
+    assert _coherent_source_subset_rejection(subset, [("geometry", complete, [], 0)], {}) is None
+
+
 def test_hypothesis_selection_rejects_numeric_fragment_even_without_printed_total(monkeypatch):
     import uda.business as business
 

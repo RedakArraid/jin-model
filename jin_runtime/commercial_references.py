@@ -63,6 +63,8 @@ def _references_after_labels(text: str, kind: str) -> list[str]:
     found: list[str] = []
     for label in label_re.finditer(folded):
         tail = folded[label.end():label.end() + 140]
+        if kind == "quote":
+            tail = re.sub(r"^ELM\s+(?=DPI-\d{6}-\d{4}\b)", "", tail)
         first = _REFERENCE_RE.match(tail)
         if not first:
             continue
