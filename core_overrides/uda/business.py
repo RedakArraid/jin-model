@@ -3081,6 +3081,10 @@ def _semantic_text_table_items_v68(pages, config: dict, default_currency="EUR"):
         rf"(?:\s*[EUR€$£])?\s*$",
         re.I,
     )
+    two_row_unpriced_detail = re.compile(
+        rf"^(?P<internal>{code})\s+(?P<supplier>{code})\s+(?P<uom>{unit})\s*$",
+        re.I,
+    )
     conventional = re.compile(
         rf"^(?P<internal>{code})\s+(?P<supplier>{code})\s+(?P<description>.+?)\s+"
         rf"(?P<uom>{unit})\s+(?P<quantity>{number})\s+(?P<price>{number})\s+"
@@ -3114,11 +3118,24 @@ def _semantic_text_table_items_v68(pages, config: dict, default_currency="EUR"):
         confidence = max(0.0, min(1.0, float(page.confidence or 0.0) * 0.94))
         pending = None
         awaiting_supplier = None
+        awaiting_unpriced_continuation = None
         page_items_before = len(items)
 
         for raw in lines[header_idx + 1:]:
             text = " ".join(raw.split())
             low = _fold(text)
+            if awaiting_unpriced_continuation is not None:
+                continuation = re.fullmatch(
+                    r"(?P<spec>\d+(?:[,.]\d+)?\s*KW)\s+(?P<offer>OFFRE\b.+)", text, re.I
+                )
+                if continuation:
+                    item = awaiting_unpriced_continuation
+                    item.description = f"{item.description} {continuation.group('spec')}"
+                    item.notes.append(continuation.group("offer"))
+                    item.raw_text = f"{item.raw_text} | {text}"
+                awaiting_unpriced_continuation = None
+                if continuation:
+                    continue
             if len(items) > page_items_before and re.search(
                 r"\b(?:horaires?\s+de\s+reception|siege\s+social|conditions\s+generales|"
                 r"total\s+poids|total\s+ht|total\s+ttc|merci\s+de\s+nous|suite\s+page)\b",
@@ -3144,6 +3161,36 @@ def _semantic_text_table_items_v68(pages, config: dict, default_currency="EUR"):
                 continue
             if awaiting_supplier is not None:
                 awaiting_supplier = None
+
+            unpriced = two_row_unpriced_detail.fullmatch(text) if pending is not None else None
+            if unpriced is not None:
+                description, quantity, week, description_raw = pending
+                internal = reference_candidate(unpriced.group("internal"))
+                supplier = reference_candidate(unpriced.group("supplier"))
+                if internal and supplier and quantity > 0:
+                    item = LineItem(
+                        line_number=str(len(items) + 1),
+                        material_number=supplier,
+                        article_number=supplier,
+                        customer_material_number=internal,
+                        supplier_material_number=supplier,
+                        description=description,
+                        quantity=quantity,
+                        ordered_quantity=quantity,
+                        uom=normalize_unit(unpriced.group("uom")),
+                        currency=default_currency,
+                        delivery_week=week,
+                        delivery_period=week,
+                        raw_text=f"{description_raw} | {text}",
+                        page=page.page,
+                        confidence=confidence,
+                        warnings=["Unit price and line amount are not printed on the source row."],
+                    )
+                    items.append(item)
+                    last_product = item
+                    awaiting_unpriced_continuation = item
+                pending = None
+                continue
 
             # The second physical row of the ERP layout contains customer code,
             # optional supplier reference, UOM, price and amount.
@@ -10258,6 +10305,40 @@ def _coherent_source_subset_rejection(lines, hypotheses, total_fit):
     return None
 
 
+def _unpriced_model_quantity_rejection(lines, recovered):
+    import re
+
+    if not lines or len(recovered) < 2 or len(lines) >= len(recovered):
+        return None
+    marker = "Unit price and line amount are not printed on the source row."
+    if any(marker not in (line.warnings or []) or line.unit_price is not None
+           or line.net_unit_price is not None or line.line_total is not None
+           for line in recovered):
+        return None
+    for line in lines:
+        quantity = line.quantity
+        unit = str(line.uom or "").strip()
+        if (quantity is None or float(quantity) < 10 or not float(quantity).is_integer()
+                or not re.fullmatch(r"[A-Z]{1,4}", unit, re.I)):
+            return None
+        reference = str(line.supplier_material_number or line.material_number or "")
+        source_rows = [" ".join(part.split()) for part in str(line.raw_text or "").split(" | ")]
+        matched = [item for item in recovered
+                   if item.page == line.page and str(item.supplier_material_number or "") == reference
+                   and len(str(item.raw_text or "").split(" | ")) >= 2
+                   and " ".join(item.raw_text.split(" | ")[1].split()) in source_rows
+                   and item.quantity != quantity]
+        model = re.compile(r"(?<![A-Z0-9])[A-Z]{1,8}" + str(int(quantity))
+                           + re.escape(unit) + r"(?![A-Z0-9])", re.I)
+        if not matched or not any(model.search(str(item.description or "")) for item in recovered):
+            return None
+    return {
+        "reason": "model_code_misread_as_quantity_in_unpriced_table",
+        "candidate_lines": len(lines),
+        "source_supported_lines": len(recovered),
+    }
+
+
 def enhance_purchase_order_with_native_structure(po, tables, pages, config: dict):
     """V4.7 post-processor: strict semantic guards + native/geometry hypothesis fusion."""
     import re
@@ -10500,6 +10581,8 @@ def enhance_purchase_order_with_native_structure(po, tables, pages, config: dict
             rejection = _coherent_source_subset_rejection(
                 candidate_lines, hypotheses, result[2]
             )
+        if rejection is None and name != "semantic_text_table":
+            rejection = _unpriced_model_quantity_rejection(candidate_lines, semantic_text_lines)
         if rejection:
             suppressed_hypotheses[name] = rejection
             continue

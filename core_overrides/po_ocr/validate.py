@@ -92,7 +92,7 @@ def validate(result: PurchaseOrderResult, cfg: dict) -> PurchaseOrderResult:
         if bad:
             warnings.append(f"Negative unit prices detected on line(s): {', '.join(bad)}")
 
-    if cfg.get("line_sum_check", True) and result.lines:
+    if cfg.get("line_sum_check", True):
         amounts = [x.line_total for x in result.lines if x.line_total is not None]
         if amounts:
             product_sum = sum(amounts)
@@ -121,6 +121,11 @@ def validate(result: PurchaseOrderResult, cfg: dict) -> PurchaseOrderResult:
                     "document_sum": document_sum, "target": None,
                     "status": "computed_only", "valid": None,
                 }
+        else:
+            result.totals.calculated_line_total = None
+            result.totals.calculated_line_total_confidence = None
+            result.totals.calculated_additional_charges = None
+            result.totals.calculated_document_net = None
 
     if cfg.get("additional_charge_arithmetic_check", True) and getattr(result, "additional_charges", None):
         checked = 0

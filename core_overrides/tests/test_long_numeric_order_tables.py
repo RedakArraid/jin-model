@@ -9,6 +9,7 @@ from po_ocr.pdf_native import extract_native_page
 from po_ocr.validate import validate
 from uda.business import (
     _coherent_source_subset_rejection,
+    _unpriced_model_quantity_rejection,
     _material_anchored_numeric_row_items_v61,
     _strict_text_totals_v48,
     enhance_purchase_order_with_native_structure,
@@ -142,6 +143,33 @@ def test_source_text_can_match_subset_without_geometry():
 
     subset[0].raw_text = "UNRELATED 2 10,00 20,00"
     assert _coherent_source_subset_rejection(subset, [("geometry", complete, [], 0)], {}) is None
+
+
+def test_unpriced_table_rejects_model_code_misread_as_quantity():
+    marker = "Unit price and line amount are not printed on the source row."
+    recovered = [
+        LineItem(material_number="7733704056", supplier_material_number="7733704056",
+                 description="PAC EXTERIEURE CL5001L", quantity=1, page=1,
+                 raw_text="PAC EXTERIEURE CL5001L 1,00 50/26 | 1938266 7733704056 PIECE | 7KW OFFRE N° HLA-081226-1220", warnings=[marker]),
+        LineItem(material_number="7733703573", supplier_material_number="7733703573",
+                 description="PAC INTERIEURE CL5001IL", quantity=1, page=1,
+                 raw_text="PAC INTERIEURE CL5001IL 1,00 50/26 | 1938266 7733703573 PIECE", warnings=[marker]),
+    ]
+    false_line = LineItem(material_number="7733704056", supplier_material_number="7733704056",
+                          description="PAC INTERIEURE CL IL", quantity=5001, uom="IL",
+                          unit_price=1, line_total=5001, page=1,
+                          raw_text="1938266 7733704056 PIECE | PAC INTERIEURE CL5001IL 1,00 50/26")
+    assert _unpriced_model_quantity_rejection([false_line], recovered)["reason"] == (
+        "model_code_misread_as_quantity_in_unpriced_table"
+    )
+    false_line.raw_text = "UNRELATED 7733704056 PIECE"
+    assert _unpriced_model_quantity_rejection([false_line], recovered) is None
+    false_line.raw_text = "1938266 7733704056 PIECE"
+    false_line.quantity = 1
+    assert _unpriced_model_quantity_rejection([false_line], recovered) is None
+    false_line.quantity = 5001
+    recovered[0].unit_price = 15
+    assert _unpriced_model_quantity_rejection([false_line], recovered) is None
 
 
 def test_hypothesis_selection_rejects_numeric_fragment_even_without_printed_total(monkeypatch):

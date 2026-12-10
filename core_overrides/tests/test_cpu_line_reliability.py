@@ -515,6 +515,28 @@ def test_repeated_product_in_distinct_source_rows_is_not_extraction_duplicate():
     assert po.validation.checks["duplicate_lines"] == {"count": 1, "valid": False}
 
 
+def test_revalidation_clears_obsolete_calculated_totals_without_erasing_printed_totals():
+    po = PurchaseOrderResult(document=DocumentMeta(
+        id="x", filename="x.pdf", extension="pdf", file_size=1, sha256="x",
+        page_count=1, is_pdf=True, processing_timestamp="2026-01-01T00:00:00Z",
+        model_version="test",
+    ))
+    po.lines = [LineItem(material_number="7733704056", description="PAC", quantity=5001,
+                         unit_price=1, line_total=5001)]
+    validate(po, {})
+    assert po.totals.calculated_document_net == 5001
+    po.totals.total_net = 123
+    po.lines = [LineItem(material_number="7733704056", description="PAC", quantity=1)]
+
+    validate(po, {})
+
+    assert po.totals.total_net == 123
+    assert po.totals.calculated_line_total is None
+    assert po.totals.calculated_line_total_confidence is None
+    assert po.totals.calculated_additional_charges is None
+    assert po.totals.calculated_document_net is None
+
+
 def test_dual_reference_receipt_date_table_recovers_lines_dates_and_descriptions():
     page = _page([
         (300, [("N°", 4, 14), ("Référence", 25, 72), ("fournisseur", 76, 125),
@@ -2442,6 +2464,51 @@ def test_semantic_text_table_recovers_quantity_first_product_and_shipping():
     assert lines[0].description == "CONSOLE CL5000IU CN35E"
     assert (lines[0].quantity, lines[0].unit_price, lines[0].line_total) == (1, 497.48, 497.48)
     assert charges[0].charge_type == "shipping" and charges[0].amount == 55
+
+
+def test_semantic_table_preserves_two_unpriced_lines_without_inventing_amounts():
+    page = _page([
+        (180, [("DESIGNATION QUANTITES DELAI MONTANT", 20, 575)]),
+        (195, [("CODE REFERENCE FOURNISSEUR Sem/Ann P.U NET H.T.", 20, 575)]),
+        (220, [("PAC AIR/AIR - U.EXT. MONOSPLIT - CL5001L 70 E R32 1,00 50/26", 20, 450)]),
+        (235, [("1938266 7733704056 PIECE", 20, 400)]),
+        (250, [("7KW OFFRE N° : HLA-081226-1220", 20, 300)]),
+        (280, [("PAC AIR/AIR - U.INT. GAINABLE - CL5001IL D 70E R32 1,00 50/26", 20, 450)]),
+        (295, [("1938266 7733703573 PIECE", 20, 400)]),
+        (310, [("7KW OFFRE N° : HLA-081226-1220", 20, 300)]),
+    ])
+
+    lines, charges = _semantic_text_table_items_v68([page], {})
+
+    assert not charges
+    assert [line.supplier_material_number for line in lines] == ["7733704056", "7733703573"]
+    assert [line.customer_material_number for line in lines] == ["1938266", "1938266"]
+    assert [line.quantity for line in lines] == [1, 1]
+    assert [line.delivery_week for line in lines] == ["50/26", "50/26"]
+    assert all(line.unit_price is None and line.line_total is None for line in lines)
+    assert all(line.description.endswith("7KW") for line in lines)
+    assert [line.notes for line in lines] == [["OFFRE N° : HLA-081226-1220"]] * 2
+
+    po = PurchaseOrderResult(document=DocumentMeta(
+        id="unpriced", filename="unpriced.pdf", extension="pdf", file_size=1, sha256="test",
+        page_count=1, is_pdf=True, processing_timestamp="2026-01-01T00:00:00Z", model_version="test",
+    ))
+    po.pages = [page]
+    po.lines = [LineItem(
+        material_number="7733704056", supplier_material_number="7733704056",
+        description="PAC INTERIEURE CL IL", quantity=5001, uom="IL", unit_price=1,
+        line_total=5001, page=1,
+        raw_text="1938266 7733704056 PIECE | PAC AIR/AIR - U.INT. GAINABLE - CL5001IL D 70E R32 1,00 50/26",
+    )]
+    validate(po, {})
+    assert po.totals.calculated_document_net == 5001
+
+    result = enhance_purchase_order_with_native_structure(po, [], [page], load_config(None))
+
+    assert [line.supplier_material_number for line in result.lines] == ["7733704056", "7733703573"]
+    assert all(line.quantity == 1 and line.unit_price is None and line.line_total is None for line in result.lines)
+    assert result.totals.calculated_document_net is None
+    assert result.validation.checks["line_parser_hypothesis"]["selected"] == "semantic_text_table"
 
 
 def test_semantic_table_preserves_repeated_printed_products_and_fees():
