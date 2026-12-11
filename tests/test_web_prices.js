@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { test } = require('node:test');
 const vm = require('node:vm');
-const source = fs.readFileSync(path.join(__dirname, '../web/app.js'), 'utf8');
+const source = fs.readFileSync(path.join(__dirname, '../web/app.js'), 'utf8').replace(/\r\n/g, '\n');
 const start = source.indexOf('const fmt =');
 const end = source.indexOf('\n};', source.indexOf('const unitPriceLabel =', start)) + 3;
 assert.ok(start >= 0 && end > start);
@@ -14,6 +14,11 @@ const normalizedStart = source.indexOf('function normalizedLine');
 const normalizedEnd = source.indexOf('\n}\n', normalizedStart) + 3;
 assert.ok(normalizedStart >= 0 && normalizedEnd > normalizedStart);
 vm.runInContext(source.slice(normalizedStart, normalizedEnd) + '\nthis.normalizedLine = normalizedLine;', context);
+const summaryStart = source.indexOf('const extractedValue =');
+const summaryEnd = source.indexOf('\nconst quotationOf', summaryStart);
+assert.ok(summaryStart >= 0 && summaryEnd > summaryStart);
+vm.runInContext(source.slice(summaryStart, summaryEnd)
+  + '\nthis.summaryDisplayValue = summaryDisplayValue; this.summaryParties = summaryParties;', context);
 
 test('unit prices keep printed decimals while document totals use cents', () => {
   assert.equal(context.price({ unit_price: 7.945 }, 'EUR'), '7,945 EUR');
@@ -33,4 +38,17 @@ test('delivery weeks are displayed for raw and clean line contracts', () => {
     references: { material_number: '7716780595' },
     delivery: { week: '45/26' },
   }).requested_delivery_date, '45/26');
+});
+
+test('summary uses normalized parties and suppresses empty field objects', () => {
+  const raw = { buyer: { name: 'B.P. 54' }, supplier: { name: 'Fax + commande' } };
+  const clean = { parties: { buyer: { name: 'CLIENT' }, supplier: { name: 'FOURNISSEUR' } } };
+  assert.equal(context.summaryParties(clean, raw).buyer.name, 'CLIENT');
+  assert.equal(context.summaryParties(clean, raw).supplier.name, 'FOURNISSEUR');
+  assert.equal(context.summaryParties({ parties: {} }, raw).buyer, undefined);
+  assert.equal(context.summaryParties({}, raw).buyer.name, 'B.P. 54');
+  assert.equal(context.summaryDisplayValue({ value: null, confidence: 0 }), null);
+  assert.equal(context.summaryDisplayValue({ confidence: 0 }), null);
+  assert.equal(context.summaryDisplayValue({ value: 'ABC' }), 'ABC');
+  assert.equal(context.summaryDisplayValue(0), 0);
 });

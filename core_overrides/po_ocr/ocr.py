@@ -284,6 +284,52 @@ def words_to_text(words: list[WordToken]) -> str:
     return "\n".join(" ".join(w.text for w in row) for row in rows)
 
 
+def recover_low_confidence_dimensions(page, image: Image.Image, cfg: dict) -> None:
+    anchors = [word for word in page.words if word.source == "ocr" and word.confidence >= .6
+               and re.fullmatch(r"\d{1,3}[Xx][0-9Zz]{1,3}", word.text)]
+    if not anchors:
+        return
+    corrections = []
+    candidates = [word for word in page.words if word.source == "ocr" and word.confidence < .45
+                  and re.fullmatch(r"\d{5,7}", word.text)
+                  and page.width * .18 <= word.bbox[0] <= page.width * .7
+                  and any(abs(word.bbox[0] - anchor.bbox[0]) <= page.width * .025
+                          for anchor in anchors)]
+    for word in candidates[:8]:
+        height = max(1, word.bbox[3] - word.bbox[1])
+        padding = max(4, int(height * .45))
+        crop = image.crop((max(0, int(word.bbox[0] - padding)),
+                           max(0, int(word.bbox[1] - padding)),
+                           min(image.width, int(word.bbox[2] + padding)),
+                           min(image.height, int(word.bbox[3] + padding))))
+        readings = []
+        for psm in (7, 8):
+            try:
+                result = _tesseract_single(crop, page.page, {
+                    **cfg, "languages": ["eng"], "single_pass_timeout_seconds": 10,
+                }, psm=psm, scale=2.0)
+            except (RuntimeError, OSError):
+                break
+            matches = [fresh for fresh in result.words if fresh.confidence >= .65
+                       and re.fullmatch(r"\d{1,3}[Xx]\d{1,3}", fresh.text)]
+            if len(matches) != 1:
+                break
+            readings.append(matches[0])
+        if len(readings) != 2 or readings[0].text.upper() != readings[1].text.upper():
+            continue
+        value = readings[0].text.upper()
+        prefix, suffix = value.split("X")
+        if not (word.text.startswith(prefix) and word.text.endswith(suffix)
+                and 1 <= len(word.text) - len(prefix) - len(suffix) <= 2):
+            continue
+        corrections.append({"original": word.text, "value": value, "bbox": word.bbox})
+        word.text = value
+        word.confidence = min(reading.confidence for reading in readings)
+    if corrections:
+        page.text = words_to_text(page.words)
+        page.ocr_diagnostics["dimension_recovery"] = corrections
+
+
 def recover_underlined_role_labels(page, image: Image.Image, cfg: dict) -> None:
     """Re-read missing postal captions after line removal.
 

@@ -14,6 +14,7 @@ from uda.business import (
     _native_table_line_items_and_charges,
     _repair_dual_reference_piece_table,
     _repair_repeated_ocr_border_references,
+    _repair_scanned_adjacent_party_columns,
     _sanitize_summary_totals_v46,
     _semantic_text_table_items_v68,
     _slash_reference_unpriced_items,
@@ -24,6 +25,46 @@ from uda.models import SourceRef, UniversalTable
 from jin_runtime.order_numbers import _explicit_geometry_prefix_is_compatible
 
 from test_order_table_header_cells import order, page
+
+
+def test_scanned_adjacent_vendor_contacts_do_not_pollute_delivery_party():
+    source = page([
+        (10, [("PROLIANS", 60, 190), ("PROLIANS", 305, 370),
+              ("MARTIN", 378, 430), ("HEULIN", 438, 490)]),
+        (135, [("Tél : 0247326037", 20, 125), ("ELM LEBLANC SAS", 315, 450)]),
+        (260, [("Adresse", 65, 110), ("Livraison:", 115, 180)]),
+        (275, [("PROLIANS MR ST PIERRE COR", 20, 165), ("Té1:", 425, 450),
+               ("0820003000", 460, 530)]),
+        (290, [("BATIMENT SERVICES", 20, 160), ("Fax:", 425, 450),
+               ("0143117317", 460, 530)]),
+        (305, [("30 RUE DES GRANDS MORTIERS", 20, 220)]),
+    ])
+    source.source_type = "scan_ocr"
+    result = order()
+    result.buyer.name = "+9 PROLIANS PROLIANS MARTIN HEULIN"
+    result.buyer.phone = "02 47 32 60 00"
+    result.buyer.contact.phone = "0247326037"
+    result.supplier.name = "ELM LEBLANC SAS"
+    result.supplier.phone = result.supplier.contact.phone = "02 47 32 60 00"
+    result.supplier.fax = result.supplier.contact.fax = "02 47 63 29 19"
+    result.buyer.fax = "02 47 63 29 19"
+    result.ship_to.name = result.ship_to.legal_name = "PROLIANS MR ST PIERRE COR Té1: 0820003000"
+    result.ship_to.fax = result.ship_to.contact.fax = "0143117317"
+
+    result, repairs = _repair_scanned_adjacent_party_columns(result, [source])
+
+    assert repairs > 0
+    assert result.buyer.name == "PROLIANS MARTIN HEULIN"
+    assert result.buyer.phone == "0247326037"
+    assert result.ship_to.name == "PROLIANS MR ST PIERRE COR"
+    assert result.ship_to.contact.fax is None
+    assert result.supplier.contact.phone == "0820003000"
+    assert result.supplier.contact.fax == "0143117317"
+
+    untouched = order()
+    untouched.supplier.name = "ELM LEBLANC SAS"
+    untouched.ship_to.name = "AUTRE DESTINATAIRE"
+    assert _repair_scanned_adjacent_party_columns(untouched, [source])[1] == 0
 
 
 def test_native_unpriced_slash_reference_table_keeps_all_pages_and_both_references():

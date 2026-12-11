@@ -4,9 +4,43 @@ from po_ocr.address_intelligence import parse_address
 from po_ocr.address_roles import build_business_addresses, recover_explicit_role_blocks
 from po_ocr.extract import extract_multiline_lines_from_pages
 from po_ocr.models import Address, LineItem, Totals
+from po_ocr.ocr import OCRCandidate, recover_low_confidence_dimensions
+from PIL import Image
 from uda.business import _reconcile_scanned_footer_arithmetic_v5205
 
 from test_order_table_header_cells import order, page
+
+
+def test_low_confidence_dimension_requires_two_agreeing_ocr_reads(monkeypatch):
+    source = page([
+        (180, [("15XZ1", 170, 200)]),
+        (220, [("153221", 170, 200)]),
+    ])
+    source.source_type = "scan_ocr"
+    for word in source.words:
+        word.source = "ocr"
+    source.words[0].confidence = .9
+    source.words[1].confidence = .21
+    image = Image.new("RGB", (595, 842), "white")
+
+    def read(crop, page_number, cfg, psm, scale):
+        token = source.words[0].model_copy(update={"text": "15X21", "confidence": .8})
+        return OCRCandidate(text=token.text, words=[token], confidence=.8, psm=psm)
+
+    monkeypatch.setattr("po_ocr.ocr._tesseract_single", read)
+    recover_low_confidence_dimensions(source, image, {})
+    assert source.words[1].text == "15X21"
+    assert source.ocr_diagnostics["dimension_recovery"][0]["original"] == "153221"
+
+    source.words[1].text = "153221"
+    source.words[1].confidence = .21
+    def disagree(crop, page_number, cfg, psm, scale):
+        token = source.words[0].model_copy(update={"text": "15X21" if psm == 7 else "15X22", "confidence": .8})
+        return OCRCandidate(text=token.text, words=[token], confidence=.8, psm=psm)
+
+    monkeypatch.setattr("po_ocr.ocr._tesseract_single", disagree)
+    recover_low_confidence_dimensions(source, image, {})
+    assert source.words[1].text == "153221"
 
 
 def test_ocr_letter_only_customer_code_keeps_paired_numeric_material_and_all_lines():

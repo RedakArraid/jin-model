@@ -188,6 +188,9 @@ class PurchaseOrderOCR:
         if self.config.get("layout", {}).get("verify_compact_order_header", True):
             from .extract import verify_compact_header_number
             verify_compact_header_number(page_result, processed, self.config["ocr"])
+        if source_type == "scan_ocr" and self.config.get("layout", {}).get("recover_low_confidence_dimensions", True):
+            from .ocr import recover_low_confidence_dimensions
+            recover_low_confidence_dimensions(page_result, processed, self.config["ocr"])
         return page_result
 
     def _local_pages(self, path: str | Path, extension: str) -> tuple[list[PageResult], list[str]]:

@@ -78,6 +78,15 @@ const lineReferenceLabel = (line, includeCommercial = true) => {
 const extractedValue = value => (
   value && typeof value === 'object' && 'value' in value ? value.value : value
 );
+const summaryDisplayValue = value => {
+  const resolved = extractedValue(value);
+  return resolved != null && typeof resolved !== 'object' ? resolved : null;
+};
+const summaryParties = (cleanOrder, purchaseOrder) => (
+  cleanOrder?.parties != null ? cleanOrder.parties : {
+    buyer: purchaseOrder?.buyer || {}, supplier: purchaseOrder?.supplier || {},
+  }
+);
 const quotationOf = result => result?.quotation_extraction || result?.normalized_output?.quotation || null;
 const quotationField = value => extractedValue(value) ?? null;
 const quotationSource = evidence => evidence?.page ? `p. ${evidence.page}` : null;
@@ -514,7 +523,8 @@ downloadRawBtn.addEventListener('click', () => {
 // ── KV + Metrics helpers ────────────────────────────────────────────────────
 function fillKv(container, entries) {
   container.innerHTML = '';
-  for (const [k, v] of entries) {
+  for (const [k, entry] of entries) {
+    const v = summaryDisplayValue(entry);
     if (v == null || v === '' || v === '—') continue;
     const d = document.createElement('div');
     d.className = 'kv';
@@ -1027,6 +1037,7 @@ function render(r) {
   const summaryEl = document.getElementById('summary');
   const quoteNumbers = (po.quote_numbers || []).map(value => value?.value ?? value).filter(Boolean);
   const derogationNumbers = (po.derogation_numbers || []).map(value => value?.value ?? value).filter(Boolean);
+  const parties = summaryParties(cleanOrder, b);
   fillKv(summaryEl, [
     ['N° commande client', pick(po, ['number.value',             'number'])],
     ['Page du n° client',  r.order_number_check?.source_evidence?.page],
@@ -1034,13 +1045,13 @@ function render(r) {
     ['Date commande',     pick(po, ['order_date.value',          'order_date'])],
     ['Livraison souhaitée', pick(po, ['expected_delivery_date.value', 'required_date.value'], extractedValue(cleanOrder.requested_delivery_date))],
     ['Devise',            pick(po, ['currency.value'],           tot.currency)],
-    ['Acheteur',          pick(b,  ['buyer.name'])],
-    ['Fournisseur',       pick(b,  ['supplier.name'])],
-    ['Contact acheteur',  pick(b,  ['buyer.contact.name',        'contact_name'])],
-    ['E-mail acheteur',   pick(b,  ['buyer.contact.email',       'buyer.email'])],
-    ['Téléphone acheteur', pick(b, ['buyer.contact.phone',      'buyer.phone'])],
-    ['Contact fournisseur', pick(b, ['supplier.contact.name'])],
-    ['E-mail fournisseur', pick(b, ['supplier.contact.email',   'supplier.email'])],
+    ['Acheteur',          pick(parties, ['buyer.name'])],
+    ['Fournisseur',       pick(parties, ['supplier.name'])],
+    ['Contact acheteur',  pick(parties, ['buyer.contact.name'])],
+    ['E-mail acheteur',   pick(parties, ['buyer.contact.email', 'buyer.email'])],
+    ['Téléphone acheteur', pick(parties, ['buyer.contact.phone', 'buyer.phone'])],
+    ['Contact fournisseur', pick(parties, ['supplier.contact.name'])],
+    ['E-mail fournisseur', pick(parties, ['supplier.contact.email', 'supplier.email'])],
     ['Réf. fournisseur',  pick(po, ['vendor_reference.value',   'vendor_reference'])],
     ['Réf. client',       pick(po, ['customer_reference.value', 'customer_reference'])],
     ['Code agence client', pick(po, ['customer_agency_code.value', 'customer_agency_code'])],

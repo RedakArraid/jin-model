@@ -5432,6 +5432,102 @@ def _repair_supplier_order_mastheads_v5204(po, pages, config: dict):
     return po, repairs
 
 
+def _repair_scanned_adjacent_party_columns(po, pages):
+    import re
+    from po_ocr.extract import all_rows
+
+    if not pages or pages[0].source_type != "scan_ocr":
+        return po, 0
+    page = pages[0]
+    rows = all_rows([page], y_factor=0.5)
+    split = page.width * 0.5
+
+    def zone(row, right):
+        return " ".join(word.text for word in row.words
+                        if ((word.bbox[0] + word.bbox[2]) / 2 >= split) == right).strip()
+
+    supplier_name = _fold(str(po.supplier.name or ""))
+    supplier_row = next((row for row in rows if row.bbox[1] < page.height * 0.3
+                         and supplier_name and supplier_name in _fold(zone(row, True))), None)
+    delivery_index = next((index for index, row in enumerate(rows)
+                           if row.bbox[1] < page.height * 0.45
+                           and re.search(r"\badresse\s+(?:de\s+)?livraison\b", _fold(row.text))), None)
+    if supplier_row is None or delivery_index is None:
+        return po, 0
+    nearby = rows[delivery_index + 1:delivery_index + 8]
+    left = [zone(row, False) for row in nearby if zone(row, False)]
+    if not left or not _fold(str(po.ship_to.name or "")).startswith(_fold(left[0])):
+        return po, 0
+
+    repairs = 0
+    original_buyer_numbers = {
+        field: re.sub(r"\D", "", str(getattr(po.buyer, field, None) or ""))
+        for field in ("phone", "fax")
+    }
+    for row in rows:
+        if row.bbox[1] >= page.height * 0.08:
+            break
+        candidate = zone(row, True)
+        left_tokens = _fold(zone(row, False)).split()
+        candidate_tokens = _fold(candidate).split()
+        if (len(candidate_tokens) >= 2 and candidate_tokens[0] in left_tokens
+                and _fold(candidate) in _fold(str(po.buyer.name or ""))
+                and _company_name_quality_v48(candidate) >= 0.62):
+            po.buyer.name = candidate
+            po.buyer.legal_name = candidate
+            repairs += 1
+            break
+
+    if po.ship_to.name != left[0]:
+        po.ship_to.name = left[0]
+        po.ship_to.legal_name = left[0]
+        repairs += 1
+
+    masthead_numbers = set()
+    for row in rows:
+        if row.bbox[1] >= page.height * 0.1:
+            break
+        for value in re.findall(r"(?<!\d)0\d(?:[ .-]?\d{2}){4}(?!\d)", zone(row, True)):
+            masthead_numbers.add(re.sub(r"\D", "", value))
+    for row in rows:
+        if row.bbox[1] >= rows[delivery_index].bbox[1]:
+            break
+        match = re.search(r"\b(tel|te1|fax)\s*[:.]\s*([\d .-]{10,25})", _fold(zone(row, False)))
+        if not match:
+            continue
+        field = "fax" if match.group(1) == "fax" else "phone"
+        number = re.sub(r"\D", "", match.group(2))
+        nested_number = re.sub(r"\D", "", str(getattr(po.buyer.contact, field, None) or ""))
+        if len(number) == 10 and number == nested_number:
+            setattr(po.buyer, field, number)
+            repairs += 1
+
+    right_rows = [zone(row, True) for row in nearby]
+    contacts = {}
+    for text in right_rows:
+        match = re.search(r"\b(tel|te1|fax)\s*[:.]\s*([\d .-]{10,25})", _fold(text))
+        if match:
+            number = re.sub(r"\D", "", match.group(2))
+            if len(number) == 10:
+                contacts["fax" if match.group(1) == "fax" else "phone"] = number
+    for field, number in contacts.items():
+        buyer_numbers = {re.sub(r"\D", "", str(getattr(po.buyer, field, None) or "")),
+                         re.sub(r"\D", "", str(getattr(po.buyer.contact, field, None) or ""))}
+        supplier_number = re.sub(r"\D", "", str(getattr(po.supplier.contact, field, None)
+                                                   or getattr(po.supplier, field, None) or ""))
+        if (not supplier_number or supplier_number in buyer_numbers
+            or supplier_number == original_buyer_numbers[field]
+            or supplier_number in masthead_numbers or supplier_number == number):
+            setattr(po.supplier, field, number)
+            setattr(po.supplier.contact, field, number)
+            repairs += 1
+        for owner in (po.ship_to, po.ship_to.contact):
+            if re.sub(r"\D", "", str(getattr(owner, field, None) or "")) == number:
+                setattr(owner, field, None)
+                repairs += 1
+    return po, repairs
+
+
 def _repair_supplier_purchase_order_addressee_v5173(po, pages, config: dict):
     """Resolve vendor addressee blocks on ``COMMANDE FOURNISSEUR`` forms.
 
@@ -10976,6 +11072,9 @@ def enhance_purchase_order_with_native_structure(po, tables, pages, config: dict
     _recover_supplier_fee_order_parties(po, tables, pages)
     po, parser_diag["supplier_street_fragment_repairs"] = (
         _repair_supplier_street_fragment_from_masthead(po, pages)
+    )
+    po, parser_diag["scanned_adjacent_party_column_repairs"] = (
+        _repair_scanned_adjacent_party_columns(po, pages)
     )
     _recover_reference_header_order_date(po, pages)
     if parser_diag["selected"] == "tagged_supplier_reference":
