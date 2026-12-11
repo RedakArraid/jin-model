@@ -237,6 +237,65 @@ def test_continuation_page_and_overlapping_price_row_are_not_lost_or_duplicated(
     assert offer["validation"]["status"] == "PASS"
 
 
+def _offer_with_shifted_continuation_prices(*, subtotal="2 360,00", truncated=False):
+    doc = pymupdf.open()
+    first = doc.new_page(width=612, height=792)
+    _write(first, 245, 100, "Offre de prix")
+    _write(first, 170, 680, "Thermostats")
+    _write(first, 55, 695, "Code article")
+    _write(first, 180, 695, "Designation")
+    second = doc.new_page(width=612, height=792)
+    _write(second, 55, 80, "7724001291")
+    _write(second, 115, 80, "Thermostat filaire à" if truncated else "Thermostat filaire")
+    _write(second, 55, 92, "7724001292")
+    _write(second, 115, 92, "Thermostat sans fil")
+    _write(second, 340, 92, "54,00")
+    _write(second, 395, 92, "20")
+    _write(second, 425, 92, "0,14")
+    _write(second, 460, 92, "1 080,00")
+    _write(second, 115, 104, "programmation hebdomadaire")
+    _write(second, 340, 104, "64,00")
+    _write(second, 395, 104, "20")
+    _write(second, 425, 104, "0,14")
+    _write(second, 460, 104, "1 280,00")
+    _write(second, 390, 128, "Sous-total HT")
+    _write(second, 460, 128, subtotal)
+    _write(second, 170, 170, "Prix Total net hors taxes et hors eco-participation")
+    _write(second, 450, 170, subtotal)
+    _write(second, 170, 185, "Total eco-participation net hors taxes")
+    _write(second, 450, 185, "5,60")
+    _write(second, 170, 200, "PRIX TOTAL NET (hors taxes)")
+    _write(second, 450, 200, "2 365,60")
+    _write(second, 170, 240, "Autres produits")
+    _write(second, 55, 255, "Code article")
+    _write(second, 180, 255, "Designation")
+    data = doc.tobytes()
+    doc.close()
+    return data
+
+
+def test_shifted_page_start_prices_require_arithmetic_and_subtotal_evidence():
+    offer = _extract(_offer_with_shifted_continuation_prices())["quotation_extraction"]
+    first, second = offer["line_items"]
+    assert first["references"]["article_number"] == "7724001291"
+    assert (first["quantity"], first["pricing"]["unit_price"], first["amounts"]["net"]) == (20, 54, 1080)
+    assert first["pricing"]["evidence"]["page"] == 2
+    assert "54,00" in first["pricing"]["evidence"]["source_text"]
+    assert second["references"]["article_number"] == "7724001292"
+    assert (second["quantity"], second["pricing"]["unit_price"], second["amounts"]["net"]) == (20, 64, 1280)
+    assert first["pricing"]["eco_participation_unit"] == second["pricing"]["eco_participation_unit"] == .14
+    assert offer["validation"]["status"] == "PASS"
+
+    unreconciled = _extract(_offer_with_shifted_continuation_prices(subtotal="2 361,00"))["quotation_extraction"]
+    assert unreconciled["line_items"][0]["quantity"] is None
+    assert unreconciled["validation"]["status"] == "WARNING"
+
+    truncated = _extract(_offer_with_shifted_continuation_prices(truncated=True))["quotation_extraction"]
+    assert truncated["line_items"][0]["amounts"]["net"] == 1080
+    assert "DESCRIPTION_TRUNCATED_AT_PAGE_BREAK" in truncated["line_items"][0]["warnings"]
+    assert truncated["validation"]["status"] == "WARNING"
+
+
 def test_order_with_offer_reference_is_not_treated_as_quotation():
     payload = {"document": {"primary_document_type": "purchase_order"}}
     assert "quotation_extraction" not in extract_quotation(_offer_pdf(), payload)

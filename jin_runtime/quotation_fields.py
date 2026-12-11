@@ -278,11 +278,44 @@ def _line_grid(all_pages: list[list[dict[str, Any]]], page_heights: list[float])
                     continued_on_page = True
                 else:
                     following = rows[idx + 1] if idx + 1 < len(rows) else None
+                    subtotal_row = rows[idx + 2] if idx + 2 < len(rows) else None
+                    previous = rows[idx - 1] if idx > 0 else None
+                    shifted_page_start = False
+                    if (not any(header_index < idx for header_index in headers)
+                            and active_item and previous and following and subtotal_row
+                            and active_item["evidence"]["page"] == row["page"]
+                            and active_item["evidence"]["bbox"][1] < page_height * .15
+                            and "unit_price" not in active_item["pricing"]
+                            and active_item["quantity"] is None
+                            and not active_item["amounts"]
+                            and any(word[4] == active_item["references"]["article_number"]
+                                    for word in previous["words"])
+                            and 0 < row["cy"] - previous["cy"] <= 18
+                            and 0 < following["cy"] - row["cy"] <= 18
+                            and not any(word[0] < 110 and _ARTICLE.fullmatch(word[4])
+                                        for word in following["words"])
+                            and _column(following, description_left, 333)
+                            and "sous-total" in _fold(subtotal_row["text"])
+                            and "ht" in _fold(subtotal_row["text"])):
+                        price_rows = (row, following)
+                        values = [(_money(_column(part, 333, 385)),
+                                   _column(part, 385, 415),
+                                   _money(_column(part, 415, 455)),
+                                   _money(_column(part, 455, 610))) for part in price_rows]
+                        subtotal = _money(_column(subtotal_row, 440, 610))
+                        shifted_page_start = bool(
+                            subtotal is not None
+                            and all(price is not None and quantity.isdigit() and eco is not None
+                                    and amount is not None
+                                    and abs(price * int(quantity) - amount) <= .02
+                                    for price, quantity, eco, amount in values)
+                            and abs(sum(value[3] for value in values) - subtotal) <= .02
+                        )
                     # At a page break the repeated article can have its
                     # numbers aligned with the *next* code. When that next
                     # article has a separate numeric row, keep each tuple
                     # with its own article instead of overwriting it.
-                    if (continued_on_page and active_item
+                    if ((continued_on_page or shifted_page_start) and active_item
                             and "unit_price" not in active_item["pricing"]
                             and _money(_column(row, 333, 385)) is not None
                             and _column(row, 385, 415).isdigit()
@@ -293,6 +326,14 @@ def _line_grid(all_pages: list[list[dict[str, Any]]], page_heights: list[float])
                             and not any(word[0] < 110 and _ARTICLE.fullmatch(word[4])
                                         for word in following["words"])):
                         price_target = active_item
+                        if shifted_page_start:
+                            price_words = [word for word in row["words"] if 333 <= word[0] < 610]
+                            price_target["pricing"]["evidence"] = _evidence(
+                                {**row, "words": price_words}, _column(row, 333, 610),
+                                "quotation_shifted_price_row_subtotal_v1",
+                            )
+                            if re.search(r"\b(?:à|de|du|des|pour)\s*$", active_item["description"], re.I):
+                                active_item.setdefault("warnings", []).append("DESCRIPTION_TRUNCATED_AT_PAGE_BREAK")
                     else:
                         price_target = None
                     item = {
@@ -412,6 +453,7 @@ def extract_quotation(pdf_data: bytes, payload: dict[str, Any]) -> dict[str, Any
             item["description"] and item["quantity"] is not None
             and item["pricing"].get("unit_price") is not None
             and item["amounts"].get("net") is not None
+            and "DESCRIPTION_TRUNCATED_AT_PAGE_BREAK" not in item.get("warnings", [])
             and abs(item["quantity"] * item["pricing"]["unit_price"] - item["amounts"]["net"]) <= .02
             for item in items
         )
