@@ -770,6 +770,148 @@ def _apply_printed_public_price_discount(line, text):
     return True
 
 
+def _slash_reference_unpriced_items(pages, default_currency="EUR"):
+    """Recover unpriced Bosch-style rows with paired references across pages."""
+    import re
+    from po_ocr.models import LineItem
+    from po_ocr.normalize import clean_text, normalize_unit, parse_number
+
+    header = "reference nombre designation quantite prix ht montant"
+    unit_pattern = r"PCE|PCS|PIEC(?:E|ES)?|U|UN"
+    def normalized_unit(value):
+        token = _fold(str(value)).strip(".")
+        return "PCE" if token in {"pce", "pcs", "piece", "pieces"} else normalize_unit(value)
+
+    start_pattern = re.compile(
+        rf"^(?P<customer>\d{{4,8}})\s*/\s*(?P<pack>\d+(?:[,.]\d+)?)\s*"
+        rf"(?P<pack_unit>{unit_pattern})\s+(?P<description>.+?)\s+"
+        rf"(?P<quantity>\d+(?:[,.]\d+)?)\s*(?P<unit>{unit_pattern})$",
+        re.I,
+    )
+    supplier_pattern = re.compile(r"^(?P<reference>\d{8,13})(?:\s+(?P<description>.*))?$", re.I)
+    ignored = re.compile(r"^(?:produit fini|soit\s*:|page\s+\d+\s*/\s*\d+)", re.I)
+    items = []
+
+    for page in pages:
+        if getattr(page, "source_type", None) != "native_pdf":
+            continue
+        lines = [" ".join(line.split()) for line in str(page.text or "").splitlines() if line.strip()]
+        if not any(_fold(line).strip() == header for line in lines):
+            continue
+        starts = [(index, start_pattern.fullmatch(line))
+              for index, line in enumerate(lines)]
+        starts = [(index, match) for index, match in starts if match]
+        possible_starts = [line for line in lines if re.match(r"^\d{4,8}\s*/\s*\d", line)]
+        if len(starts) != len(possible_starts):
+            return []
+        for position, (index, match) in enumerate(starts):
+            pack = parse_number(match.group("pack"))
+            quantity = parse_number(match.group("quantity"))
+            pack_unit = normalized_unit(match.group("pack_unit"))
+            unit = normalized_unit(match.group("unit"))
+            if (pack is None or quantity is None or pack_unit != unit
+                    or abs(float(pack) - float(quantity)) > 0.001):
+                return []
+
+            end = starts[position + 1][0] if position + 1 < len(starts) else len(lines)
+            supplier = None
+            description_parts = [match.group("description")]
+            source_rows = [lines[index]]
+            for continuation in lines[index + 1:end]:
+                source_rows.append(continuation)
+                folded = _fold(continuation).strip()
+                if ignored.match(folded) or folded == header:
+                    continue
+                if folded.startswith(("total", "franco", "reglement", "horaires", "page ")):
+                    break
+                if folded.startswith("pour stock") or re.match(r"^pour\s+.+?\s*/\s*(?:cmde|commande)\b", folded):
+                    continue
+                supplier_match = supplier_pattern.fullmatch(continuation)
+                if supplier_match and supplier is None:
+                    supplier = supplier_match.group("reference")
+                    tail = supplier_match.group("description")
+                    if tail:
+                        description_parts.append(tail)
+                    continue
+                if supplier and re.fullmatch(rf"[-–—]?\s*{re.escape(supplier)}", continuation):
+                    continue
+                if not supplier and re.fullmatch(r"\d{8,13}", continuation):
+                    supplier = continuation
+                    continue
+                description_parts.append(continuation)
+
+            if not supplier:
+                return []
+            description = clean_text(" ".join(description_parts))
+            description = re.sub(r"\bPRODUIT\s+FINI\b|\bSOIT\s*:\s*[\d,.]+", "", description, flags=re.I)
+            description = clean_text(description)
+            if not description:
+                return []
+            items.append(LineItem(
+                line_number=str(len(items) + 1),
+                material_number=supplier,
+                article_number=supplier,
+                customer_material_number=match.group("customer"),
+                supplier_material_number=supplier,
+                description=description,
+                quantity=quantity,
+                ordered_quantity=quantity,
+                uom=unit,
+                currency=default_currency,
+                raw_text=" | ".join(source_rows),
+                page=page.page,
+                confidence=float(page.confidence or 0.0) * 0.98,
+                warnings=["Unit price and line amount are not printed on the source row."],
+            ))
+    return items
+
+
+def _repair_repeated_ocr_border_references(lines, pages):
+    """Remove a recurring OCR '1' only when sibling references prove the prefix."""
+    import re
+
+    repaired = 0
+    for page in pages:
+        if getattr(page, "source_type", None) != "scan_ocr":
+            continue
+        page_text = str(getattr(page, "text", "") or "")
+        if not re.search(r"\|\s*8\d{8,10}\b", page_text):
+            continue
+        page_lines = [line for line in lines or [] if getattr(line, "page", None) == page.page]
+        references = []
+        for line in page_lines:
+            value = getattr(line, "supplier_material_number", None) or getattr(line, "material_number", None)
+            digits = re.sub(r"\D", "", str(value or ""))
+            if digits:
+                references.append((line, digits))
+        malformed = [(line, digits[1:]) for line, digits in references
+                     if re.fullmatch(r"18\d{10}", digits)
+                     and getattr(line, "customer_material_number", None)]
+        supported = [digits for line, digits in references
+                     if re.fullmatch(r"8\d{8,10}", digits)
+                     and getattr(line, "customer_material_number", None)]
+        if len(malformed) < 3 or len(supported) < 2:
+            continue
+        common_prefix = supported[0]
+        for value in supported[1:]:
+            while common_prefix and not value.startswith(common_prefix):
+                common_prefix = common_prefix[:-1]
+        if len(common_prefix) < 4:
+            continue
+        for line, corrected in malformed:
+            if not corrected.startswith(common_prefix):
+                continue
+            line.material_number = corrected
+            line.article_number = corrected
+            line.supplier_material_number = corrected
+            warnings = list(getattr(line, "warnings", []) or [])
+            if "leading_ocr_border_repaired_from_sibling_references" not in warnings:
+                warnings.append("leading_ocr_border_repaired_from_sibling_references")
+            line.warnings = warnings
+            repaired += 1
+    return repaired
+
+
 def _extract_geometry_table_items_v46(pages, config: dict, default_currency: str="EUR"):
     """Recover line items from visible PDF columns even when no native table object exists."""
     from po_ocr.extract import (
@@ -3057,7 +3199,11 @@ def _semantic_text_table_items_v68(pages, config: dict, default_currency="EUR"):
     def table_header_index(lines):
         for idx in range(len(lines)):
             # Header labels may be wrapped across as many as three OCR text rows.
-            window = _fold(" ".join(lines[idx:idx + 3]))
+            tokens = _fold(" ".join(lines[idx:idx + 3])).split()
+            tokens = [token[1:] if token.startswith("i")
+                      and token[1:].startswith("designa") else token
+                      for token in tokens]
+            window = " ".join(tokens)
             has_description = bool(re.search(r"\b(?:designa\w*|description|libelle)\b", window))
             has_quantity = bool(re.search(r"\b(?:quantit\w*|qte|qty|quantity|nbr)\b", window))
             has_reference = bool(re.search(r"\b(?:references?|fournisseur|article|code)\b", window))
@@ -10453,6 +10599,7 @@ def enhance_purchase_order_with_native_structure(po, tables, pages, config: dict
     semantic_text_lines, semantic_text_charges = _semantic_text_table_items_v68(
         pages, config, default_currency
     )
+    slash_unpriced_lines = _slash_reference_unpriced_items(pages, default_currency)
     vertical_reference_lines = _explicit_reference_vertical_items_v5202(
         pages, config, default_currency
     )
@@ -10580,6 +10727,8 @@ def enhance_purchase_order_with_native_structure(po, tables, pages, config: dict
             "candidate_lines":len(semantic_text_lines),
             "current_supported_lines":current_pattern_support,
         }
+    if slash_unpriced_lines:
+        hypotheses.append(("slash_reference_unpriced", slash_unpriced_lines, [], 0.28))
     if vertical_reference_lines and (
         not current_pattern_support or len(vertical_reference_lines) >= current_pattern_support
     ):
@@ -10688,6 +10837,9 @@ def enhance_purchase_order_with_native_structure(po, tables, pages, config: dict
         po.lines=chosen_lines; po.additional_charges=chosen_charges
         parser_diag["selected"]=chosen_name
     po.lines = _dedupe_line_items(po.lines)
+    parser_diag["repeated_ocr_border_reference_repairs"] = (
+        _repair_repeated_ocr_border_references(po.lines, pages)
+    )
     parser_diag["promotional_continuation_notes"] = (
         _separate_promotional_continuation_notes_v5171(po.lines)
     )

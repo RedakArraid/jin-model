@@ -655,6 +655,10 @@ def _line_from_cells(cells: dict[str, str], row: TextRow, default_currency: str)
     printed_unit_price = _parse_table_number(cells.get("unit_price"))
     net_unit_price = _parse_table_number(cells.get("net_unit_price"))
     if net_unit_price is None and cells.get("net_unit_price"):
+        split_decimal = re.match(r"^\s*(\d+)\s+([,.]\d{2,6})(?=\s|$)", cells["net_unit_price"])
+        if split_decimal:
+            net_unit_price = _parse_table_number("".join(split_decimal.groups()))
+    if net_unit_price is None and cells.get("net_unit_price"):
         # Unlabelled date/tax columns can drift into the last known price bucket.
         # Its first value is still anchored by the explicit net-price header.
         net_unit_price = _parse_table_number(
@@ -855,9 +859,7 @@ def extract_lines_from_pages(pages: list[PageResult], default_currency: str = "E
                 if item.description and ascii_fold(item.description).lower().startswith(tuple(STOP_WORDS)):
                     break
                 out.append(item)
-        if out:
-            return _merge_continuations(out)
-    return out
+    return _merge_continuations(out) if out else out
 
 def _merge_continuations(lines: list[LineItem]) -> list[LineItem]:
     result: list[LineItem] = []
@@ -1449,6 +1451,23 @@ def extract_multiline_lines_from_pages(pages: list[PageResult], default_currency
             return candidate
 
         repeated_secondary_reference_column = len(paired_reference_values) >= 2
+        has_unit_field_header = any(
+            _header_token(word.text) in {"u.f", "uf"}
+            for header_row in rows[header_idx:header_end] for word in header_row.words
+        )
+        repeated_units = Counter()
+        if x_by.get("uom") is not None or has_unit_field_header:
+            for data_row in data_rows:
+                quantity_words = [word for word in data_row.words
+                                  if abs((word.bbox[0] + word.bbox[2]) / 2 - qty_x) < page.width * 0.06
+                                  and _parse_table_number(word.text) is not None]
+                if not quantity_words:
+                    continue
+                for word in data_row.words:
+                    center = (word.bbox[0] + word.bbox[2]) / 2
+                    if (word.text.upper() in {"U", "PCE", "PIECE", "PCS"}
+                            and qty_x - page.width * 0.14 <= center < qty_x):
+                        repeated_units[(word.text.upper(), round(center / max(1, page.width * 0.01)))] += 1
         for aidx, (ridx, anchor_row, id_tokens) in enumerate(anchors):
             next_ridx = anchors[aidx + 1][0] if aidx + 1 < len(anchors) else len(data_rows)
             segment = data_rows[ridx:next_ridx]
@@ -1587,6 +1606,18 @@ def extract_multiline_lines_from_pages(pages: list[PageResult], default_currency
                 gross_unit_price = parsed_detail.gross_unit_price or gross_unit_price
                 uom = parsed_detail.uom or uom
                 line_warnings.extend(parsed_detail.warnings)
+
+            if repeated_units:
+                for word in detail_row.words:
+                    center = (word.bbox[0] + word.bbox[2]) / 2
+                    key = (word.text.upper(), round(center / max(1, page.width * 0.01)))
+                    inferred_unit = "PCE" if key[0] in {"PCE", "PIECE", "PCS"} else "U"
+                    if repeated_units[key] >= 2 and description and re.search(
+                        rf"\s+{re.escape(word.text)}$", description, re.I
+                    ) and uom in (None, inferred_unit):
+                        uom = inferred_unit
+                        description = re.sub(rf"\s+{re.escape(word.text)}$", "", description, flags=re.I)
+                        break
 
             # In many customer POs, ``Article`` is the customer's short internal
             # code while a repeated reference printed at the start of Designation

@@ -3,7 +3,9 @@
 from po_ocr.address_intelligence import parse_address
 from po_ocr.address_roles import _find_evidence, build_business_addresses
 from po_ocr.config import load_config
-from po_ocr.extract import all_rows, extract_totals
+from po_ocr.extract import (
+    all_rows, extract_lines_from_pages, extract_multiline_lines_from_pages, extract_totals,
+)
 from po_ocr.models import AdditionalCharge, Address, LineItem, Party
 from uda.business import (
     _dual_reference_discount_rows_v5202,
@@ -11,8 +13,10 @@ from uda.business import (
     _merge_explicit_page_charges_v63,
     _native_table_line_items_and_charges,
     _repair_dual_reference_piece_table,
+    _repair_repeated_ocr_border_references,
     _sanitize_summary_totals_v46,
     _semantic_text_table_items_v68,
+    _slash_reference_unpriced_items,
     _supplier_code_from_order_header,
     enhance_purchase_order_with_native_structure,
 )
@@ -20,6 +24,164 @@ from uda.models import SourceRef, UniversalTable
 from jin_runtime.order_numbers import _explicit_geometry_prefix_is_compatible
 
 from test_order_table_header_cells import order, page
+
+
+def test_native_unpriced_slash_reference_table_keeps_all_pages_and_both_references():
+    header = "REFERENCE NOMBRE DESIGNATION QUANTITE PRIX HT MONTANT"
+    first = page([], number=1)
+    first.text = "\n".join([
+        header,
+        "Pour stock",
+        "181683 / 3 PCE PAC AIR/AIR - U.INT. MONO/MULTI - 3.000 PCE",
+        "7733701564 CLIMATE 3000I - CL3000IUW2",
+        "PRODUIT FINI",
+        "Soit : 3,000",
+        "181687 / 6 PCE PAC AIR/AIR - U.INT. MONO/MULTI - 6.000 PCE",
+        "7733701566 CLIMATE 3000I - CL3000IUW3",
+        "PRODUIT FINI",
+        "Soit : 6,000",
+    ])
+    second = page([], number=2)
+    second.text = "\n".join([
+        header,
+        "181689 / 4,00 PCE PAC AIR/AIR - U.INT. MONO/MULTI - 4.000 PCE",
+        "7733701568 CLIMATE 3000I - CL3000IUW5",
+        "Soit : 4,000",
+        "TOTAL POIDS DU BON : 100 Kg",
+        "Franco : 3 000,00 EUR",
+    ])
+
+    recovered = _slash_reference_unpriced_items([first, second])
+    result = enhance_purchase_order_with_native_structure(order(), [], [first, second], load_config(None))
+
+    assert [(line.customer_material_number, line.supplier_material_number,
+             line.quantity, line.uom) for line in recovered] == [
+        ("181683", "7733701564", 3, "PCE"),
+        ("181687", "7733701566", 6, "PCE"),
+        ("181689", "7733701568", 4, "PCE"),
+    ]
+    assert len(result.lines) == 3
+    assert "Franco" not in result.lines[-1].description
+    assert result.validation.checks["line_parser_hypothesis"]["selected"] == "slash_reference_unpriced"
+    assert all(line.unit_price is None and line.line_total is None for line in result.lines)
+    assert result.totals.calculated_document_net is None
+    second.text += "\n188001 / 1 PCE ARTICLE TARIFE 1.000 PCE 10,00 10,00\n7733704000"
+    assert _slash_reference_unpriced_items([first, second]) == []
+    second.text = "\n".join([header, "188001 / 1 PCE ARTICLE 1.000 PCE", "sans reference fournisseur"])
+    assert _slash_reference_unpriced_items([first, second]) == []
+
+
+def test_prolians_semantic_table_accepts_leading_ocr_glyph_on_designation_header():
+    source = page([], number=1)
+    source.source_type = "scan_ocr"
+    source.text = "\n".join([
+        "IDESIGNATION QUANTITES |DELAI MONTANT",
+        "CODE REFERENCE FOURNISSEUR Sem/Ann P.U NET H.T.",
+        "AR A CDEBRITO@PROLIANS.EU",
+        "UNITE INT MURALE CLIMATE 3000I 4KW R32 1,00 |50/26",
+        "128775 7733701566 PIECE 137,18 137,18",
+        "7733701566",
+        "ECO-PARTICIPATION DEEE FRAIS 1,75",
+        "UNITE INT MURALE CLIMATE 3000I 2KW R32 1,00 [50/26",
+        "128864 7733701997 PIECE 114,95 114,95",
+        "7733701997",
+        "ECO-PARTICIPATION DEEE FRAIS 1,75",
+        "GROUPE EXT BOSCH CLIMATE 7000M CL7000M 53/2 E 5,3 1,00 |50/26",
+        "3801764 PIECE 976,13 976,13",
+        "7733703484",
+    ])
+
+    lines, charges = _semantic_text_table_items_v68([source], {})
+
+    assert [(line.customer_material_number, line.supplier_material_number,
+             line.quantity, line.uom, line.unit_price, line.line_total) for line in lines] == [
+        ("128775", "7733701566", 1, "EA", 137.18, 137.18),
+        ("128864", "7733701997", 1, "EA", 114.95, 114.95),
+        ("3801764", "7733703484", 1, "EA", 976.13, 976.13),
+    ]
+    assert [charge.amount for charge in charges] == [1.75, 1.75]
+
+
+def test_ocr_border_prefix_repair_requires_multiple_sibling_references():
+    references = [
+        ("C12009", "87168101420"),
+        ("C16260", "187167603280"),
+        ("C19856", "187167605370"),
+        ("C19870", "187167621440"),
+        ("C19901", "187168419910"),
+        ("C19905", "187168330150"),
+        ("C23612", "187167716300"),
+        ("C26510", "8716747369"),
+    ]
+    lines = [LineItem(
+        page=1, customer_material_number=customer, material_number=supplier,
+        supplier_material_number=supplier,
+    ) for customer, supplier in references]
+    source = page([], number=1)
+    source.source_type = "scan_ocr"
+    source.text = "C12009 |87168101420\nC26510 |8716747369"
+
+    repaired = _repair_repeated_ocr_border_references(lines, [source])
+
+    assert repaired == 6
+    assert [line.supplier_material_number for line in lines] == [
+        "87168101420", "87167603280", "87167605370", "87167621440",
+        "87168419910", "87168330150", "87167716300", "8716747369",
+    ]
+    unsupported = [LineItem(page=1, customer_material_number=f"C{index}",
+                            material_number=f"18716760{index:04d}",
+                            supplier_material_number=f"18716760{index:04d}")
+                   for index in range(3)]
+    assert _repair_repeated_ocr_border_references(unsupported, [source]) == 0
+
+
+def test_multiline_spatial_extraction_includes_repeated_headers_on_later_pages():
+    def product_page(number, code):
+        return page([
+            (180, [("Reference", 20, 75), ("Designation", 100, 190),
+                   ("Quantite", 300, 350), ("P.U.", 390, 420), ("Montant", 500, 555)]),
+            (220, [(code, 20, 75), ("Produit test", 100, 190), ("1,000", 300, 350),
+                   ("10,00", 390, 420), ("10,00", 500, 555)]),
+        ], number=number)
+
+    lines = extract_lines_from_pages([product_page(1, "7733701564"), product_page(2, "7733701566")])
+
+    assert [(line.material_number, line.page, line.line_total) for line in lines] == [
+        ("7733701564", 1, 10), ("7733701566", 2, 10),
+    ]
+
+
+def test_split_net_price_fraction_is_not_dropped_before_delivery_date():
+    from po_ocr.extract import TextRow, _line_from_cells
+
+    source = page([(220, [("C19856", 20, 70)])])
+    row = TextRow(page=1, words=source.words)
+    line = _line_from_cells({
+        "material": "C19856", "description": "ELECTRODE", "quantity": "1,000",
+        "unit_price": "71,00", "net_unit_price": "36 ,21 14/12/26",
+    }, row, "EUR")
+    assert line.net_unit_price == 36.21
+    assert line.line_total == 36.21
+
+
+def test_repeated_aligned_units_are_recovered_when_ocr_omits_unit_column():
+    source = page([
+        (180, [("Article", 20, 65), ("Designation", 100, 200), ("Quantite", 300, 340),
+               ("U.F.", 355, 375), ("P.U.", 400, 425), ("Montant", 500, 550)]),
+        (220, [("C12009", 20, 65), ("87168101420", 75, 145)]),
+        (235, [("SOUPAPE", 100, 170), ("U", 280, 290), ("1,000", 310, 340),
+               ("12,24", 400, 430), ("12,24", 500, 530)]),
+        (255, [("C16260", 20, 65), ("87167603280", 75, 145)]),
+        (270, [("SONDE", 100, 160), ("U", 280, 290), ("2,000", 310, 340),
+               ("11,32", 400, 430), ("22,64", 500, 530)]),
+    ])
+    source.source_type = "scan_ocr"
+
+    lines = extract_multiline_lines_from_pages([source])
+
+    assert [line.uom for line in lines] == ["U", "U"]
+    assert [line.description for line in lines] == ["SOUPAPE", "SONDE"]
+    assert [line.quantity for line in lines] == [1, 2]
 
 
 def test_subtotal_before_shipping_is_not_a_gross_total():
