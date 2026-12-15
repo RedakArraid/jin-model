@@ -4,6 +4,7 @@ import json
 
 import fitz
 from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
 from jin_runtime.studio_api import create_studio_router
@@ -202,3 +203,121 @@ def test_studio_full_extraction_reports_an_unavailable_engine(tmp_path, monkeypa
     assert response.status_code == 502
     assert store.get_document(document["documentId"])["extraction"] == _extraction()
     assert store.list_annotations(document["documentId"]) == []
+
+
+def test_studio_extract_accepts_and_revokes_ui_generated_bearer(tmp_path, monkeypatch):
+    for name in ("JIN_STUDIO_SERVICE_TOKEN", "JIN_STUDIO_TOKEN", "JIN_FEEDBACK_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    token_file = tmp_path / "service-token"
+    monkeypatch.setenv("JIN_STUDIO_SERVICE_TOKEN_FILE", str(token_file))
+    pdf_bytes = _order_pdf(tmp_path / "commande.pdf")
+    store = StudioStore(tmp_path / "studio")
+    store.create_user(username="admin", display_name="Admin", password="password123",
+                      roles=["ADMIN"], created_by="test")
+    app = FastAPI()
+    app.include_router(create_studio_router(store))
+    clean = {"schema_version": "jin-clean-extraction-v3", **_extraction()}
+    full = {"raw_text": "source text", "tables": [], "normalized_output": clean}
+
+    @app.post("/extract")
+    async def extract(request: Request):
+        return clean if request.query_params.get("view") == "clean" else full
+
+    admin = TestClient(app)
+    login = admin.post("/studio/auth/login", json={"username": "admin", "password": "password123"})
+    csrf = login.json()["user"]["csrfToken"]
+    assert admin.get("/studio/admin/service-token").status_code == 200
+    previous_token = token_file.read_text(encoding="utf-8").strip()
+    files = {"file": ("commande.pdf", pdf_bytes, "application/pdf")}
+    machine = TestClient(app)
+    assert machine.post("/studio/extract", files=files,
+                        headers={"Authorization": f"Bearer {previous_token}"}).json() == full
+
+    rotated = admin.post("/studio/admin/service-token/rotate", headers={"X-CSRF-Token": csrf},
+                         json={"confirm": True})
+    assert rotated.status_code == 200
+    token = rotated.json()["token"]
+    assert token != previous_token
+    for path in ("/studio/extract", "/studio/extract?view=clean"):
+        assert machine.post(path, files=files, headers={"Authorization": f"Bearer {previous_token}"}).status_code == 401
+        assert machine.post(path, files=files, headers={"Authorization": f"Bearer {token}"}).status_code == 200
+    assert store.list_documents() == []
+
+
+def test_studio_extracts_uploaded_pdf_without_storing_it(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIN_STUDIO_TOKEN", "studio-secret")
+    pdf_bytes = _order_pdf(tmp_path / "commande.pdf")
+    store = StudioStore(tmp_path / "studio")
+    clean = {"schema_version": "jin-clean-extraction-v3", **_extraction()}
+    full = {"raw_text": "source text", "tables": [{"data": [["A", "B"]]}],
+            "normalized_output": clean}
+    app = FastAPI()
+    app.include_router(create_studio_router(store))
+    calls = []
+    response_schema = app.openapi()["paths"]["/studio/extract"]["post"]["responses"]["200"]
+    assert len(response_schema["content"]["application/json"]["schema"]["anyOf"]) == 2
+    assert app.openapi()["paths"]["/studio/extract"]["post"]["security"] == [{"StudioBearer": []}]
+
+    @app.post("/extract")
+    async def extract(request: Request):
+        form = await request.form()
+        calls.append({"pdf": await form["file"].read(), "view": request.query_params.get("view"),
+                  "document_type": form.get("document_type"), "schema_json": form.get("schema_json")})
+        if form.get("document_type") == "bad":
+            return JSONResponse({"detail": "PDF invalide"}, status_code=400)
+        if form.get("document_type") == "unavailable":
+            return JSONResponse({"detail": "unavailable"}, status_code=503)
+        if form.get("document_type") == "broken":
+            return {"error": "incomplete"}
+        return clean if request.query_params.get("view") == "clean" else full
+
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer studio-secret"}
+    files = {"file": ("commande.pdf", pdf_bytes, "application/pdf")}
+    assert client.post("/studio/extract", files=files).status_code == 401
+    assert client.post("/studio/extract?view=clean", files=files).status_code == 401
+    assert client.post("/studio/extract", headers={"Authorization": "Bearer incorrect"}, files=files).status_code == 401
+    assert client.post("/studio/extract", headers={"Authorization": "Basic c3R1ZGlv"}, files=files).status_code == 401
+    result = client.post("/studio/extract", headers=headers, files=files,
+                         data={"document_type": "purchase_order", "schema_json": "{}"})
+    assert result.status_code == 200
+    assert result.json() == full
+    assert result.headers["cache-control"] == "no-store"
+    assert calls[-1] == {"pdf": pdf_bytes, "view": None, "document_type": "purchase_order",
+                         "schema_json": "{}"}
+    result = client.post("/studio/extract?view=clean", headers=headers, files=files)
+    assert result.status_code == 200
+    assert result.json() == clean
+    assert calls[-1]["view"] == "clean"
+    assert client.post("/studio/extract?view=unknown", headers=headers, files=files).status_code == 422
+    assert client.post("/studio/extract", headers=headers,
+                       files={"file": ("bad.pdf", b"not a pdf", "application/pdf")}).status_code == 422
+    assert len(calls) == 2
+    assert client.post("/studio/extract", headers=headers, files=files,
+                       data={"document_type": "bad"}).status_code == 400
+    assert client.post("/studio/extract", headers=headers, files=files,
+                       data={"document_type": "unavailable"}).status_code == 502
+    assert client.post("/studio/extract?view=clean", headers=headers, files=files,
+                       data={"document_type": "broken"}).status_code == 502
+    assert store.list_documents() == []
+    assert store.list_audit_events() == []
+    assert list(store.documents_dir.iterdir()) == []
+
+    store.create_user(username="reviewer", display_name="Reviewer", password="password123",
+                      roles=["ADMIN"], created_by="test")
+    session = TestClient(app)
+    login = session.post("/studio/auth/login", json={"username": "reviewer", "password": "password123"})
+    assert login.status_code == 200
+    events = store.list_audit_events()
+    assert session.post("/studio/extract", files=files).status_code == 401
+    csrf = login.json()["user"]["csrfToken"]
+    assert session.post("/studio/extract", files=files, headers={"X-CSRF-Token": csrf}).status_code == 401
+    assert session.post("/studio/extract?view=clean", files=files,
+                        headers={"X-CSRF-Token": csrf}).status_code == 401
+    assert session.post("/studio/extract", files=files, headers=headers).json() == full
+    assert session.post("/studio/extract?view=clean", files=files, headers=headers).json() == clean
+    assert store.list_documents() == []
+    assert store.list_audit_events() == events
+
+    monkeypatch.setattr("jin_runtime.studio_api.MAX_PDF_BYTES", len(pdf_bytes) - 1)
+    assert client.post("/studio/extract", headers=headers, files=files).status_code == 413

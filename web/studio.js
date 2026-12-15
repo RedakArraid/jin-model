@@ -858,7 +858,7 @@ function finishDocumentOpening() {
 async function extractWithJinModel(file, filename = 'document.pdf') {
   const extractionForm = new FormData();
   extractionForm.append('file', file, filename);
-  const response = await fetch('/api/extract', {
+  const response = await fetch('/api/extract?view=clean', {
     method: 'POST',
     body: extractionForm,
     credentials: 'same-origin',

@@ -4,11 +4,12 @@ from __future__ import annotations
 import hmac
 import json
 import os
-from typing import Any
+from typing import Any, Literal
 
 import httpx
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.security import HTTPBearer
 from starlette.concurrency import run_in_threadpool
 
 from jin_runtime.studio_contract import FIELD_CATALOG, StudioContractError
@@ -31,7 +32,7 @@ from jin_runtime.studio_service_auth import (
     service_token_status,
 )
 from jin_runtime.studio_region_text import StudioRegionError, extract_pdf_region_text
-from jin_runtime.studio_store import StudioConflictError, StudioNotFoundError, StudioStore
+from jin_runtime.studio_store import MAX_PDF_BYTES, StudioConflictError, StudioNotFoundError, StudioStore
 
 
 _FULL_EXTRACTION_RESPONSE = {
@@ -44,6 +45,7 @@ _FULL_EXTRACTION_RESPONSE = {
         "additionalProperties": True,
     }}},
 }
+_STUDIO_BEARER_SCHEME = HTTPBearer(scheme_name="StudioBearer", auto_error=False)
 
 
 def _is_full_extraction(extraction: Any) -> bool:
@@ -79,13 +81,7 @@ def _client_ip(request: Request) -> str:
     return str(request.client.host if request.client else "")[:128]
 
 
-def _authenticate(request: Request, repository: StudioStore) -> StudioPrincipal:
-    session_token = str(request.cookies.get(_cookie_name()) or "").strip()
-    if session_token:
-        principal = repository.resolve_session(session_token)
-        if principal is not None:
-            return principal
-
+def _authenticate_bearer(request: Request) -> StudioPrincipal:
     expected = _configured_service_token()
     header = str(request.headers.get("authorization") or "").strip()
     scheme, _, supplied = header.partition(" ")
@@ -102,6 +98,15 @@ def _authenticate(request: Request, repository: StudioStore) -> StudioPrincipal:
         detail="Authentification JIN Studio requise",
         headers={"WWW-Authenticate": "Bearer"},
     )
+
+
+def _authenticate(request: Request, repository: StudioStore) -> StudioPrincipal:
+    session_token = str(request.cookies.get(_cookie_name()) or "").strip()
+    if session_token:
+        principal = repository.resolve_session(session_token)
+        if principal is not None:
+            return principal
+    return _authenticate_bearer(request)
 
 
 def _authorize(
@@ -256,6 +261,69 @@ def create_studio_router(store: StudioStore | None = None) -> APIRouter:
     def field_catalog(request: Request) -> dict[str, Any]:
         _authorize(request, repository, "studio.read")
         return {"fields": list(FIELD_CATALOG)}
+
+    @router.post("/extract", dependencies=[Depends(_STUDIO_BEARER_SCHEME)], responses={
+        200: {
+            "description": "Complete JIN-model JSON, or normalized JSON when view=clean.",
+            "content": {"application/json": {"schema": {"anyOf": [
+                _FULL_EXTRACTION_RESPONSE["content"]["application/json"]["schema"],
+                {"type": "object", "required": ["schema_version"],
+                 "properties": {"schema_version": {"type": "string"}},
+                 "additionalProperties": True},
+            ]}}},
+        },
+        502: {"description": "JIN-model did not return valid extraction JSON."},
+    })
+    async def extract_uploaded_document(
+        request: Request,
+        file: UploadFile = File(...),
+        view: Literal["full", "clean"] = "full",
+        schema_json_value: str | None = Form(default=None, alias="schema_json"),
+        document_type: str | None = Form(default=None),
+    ) -> JSONResponse:
+        principal = _authenticate_bearer(request)
+        if not principal.allows("studio.read"):
+            raise HTTPException(status_code=403, detail="Droit insuffisant pour cette action")
+        pdf = await file.read(MAX_PDF_BYTES + 1)
+        if not pdf.startswith(b"%PDF-"):
+            raise HTTPException(status_code=422, detail="JIN Studio accepts PDF documents only")
+        if len(pdf) > MAX_PDF_BYTES:
+            raise HTTPException(status_code=413, detail="PDF exceeds the 100 MB limit")
+        form = {key: value for key, value in (
+            ("schema_json", schema_json_value), ("document_type", document_type),
+        ) if value is not None}
+        try:
+            transport = httpx.ASGITransport(app=request.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://jin-runtime") as client:
+                response = await client.post(
+                    "/extract",
+                    params={"view": "clean"} if view == "clean" else None,
+                    files={"file": (file.filename or "document.pdf", pdf, "application/pdf")},
+                    data=form,
+                    timeout=None,
+                )
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail="Extraction JIN-model indisponible") from exc
+        if response.status_code in {400, 413, 415, 422}:
+            try:
+                error = response.json()
+            except ValueError:
+                error = {}
+            detail = error.get("detail") if isinstance(error, dict) else None
+            raise HTTPException(status_code=response.status_code, detail=detail or "PDF invalide")
+        if response.status_code != 200:
+            raise HTTPException(status_code=502, detail="Extraction JIN-model impossible")
+        try:
+            extraction = response.json()
+        except ValueError as exc:
+            raise HTTPException(status_code=502, detail="Réponse JIN-model non JSON") from exc
+        if not isinstance(extraction, dict) or (
+            view == "full" and not _is_full_extraction(extraction)
+        ) or (
+            view == "clean" and not isinstance(extraction.get("schema_version"), str)
+        ):
+            raise HTTPException(status_code=502, detail="Réponse JIN-model incomplète")
+        return JSONResponse(extraction, headers={"Cache-Control": "no-store"})
 
     @router.post("/documents", status_code=201)
     async def create_document(

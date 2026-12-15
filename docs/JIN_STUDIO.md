@@ -134,43 +134,49 @@ Invoke-RestMethod "https://jin.exemple/api/studio/status" -Headers $headers
 Invoke-RestMethod "https://jin.exemple/api/studio/documents?limit=100" -Headers $headers
 ```
 
-### Retour complet JIN-model
+### Extraction sans stockage Studio
 
-Pour un document Studio existant, le contrat REST suivant renvoie directement
-le JSON complet de `/extract`, y compris `raw_text`, `tables`, les extractions
-métier, la décision de qualité et `normalized_output` :
+Envoyer directement un PDF dans le champ multipart `file` :
 
 ```powershell
-$headers = @{ Authorization = "Bearer $env:JIN_STUDIO_REMOTE_TOKEN" }
-$base = "http://127.0.0.1:8080/api/studio"
-$documentId = "jdoc-remplacer-par-identifiant"
+$base = "http://127.0.0.1:8080/api/studio/extract"
+$auth = "Authorization: Bearer $env:JIN_STUDIO_REMOTE_TOKEN"
+$pdf = "C:\chemin\commande.pdf"
 
-# Lire l'extraction complète enregistrée lors de l'import, si disponible.
-$extraction = Invoke-RestMethod "$base/documents/$documentId/extraction" -Headers $headers
+# JSON complet : texte OCR, tableaux, données métier et normalized_output.
+curl.exe --fail --show-error -H $auth -F "file=@$pdf" $base
 
-# Relancer explicitement JIN-model sur le PDF enregistré.
-$extraction = Invoke-RestMethod "$base/documents/$documentId/extraction" `
-  -Method Post -Headers $headers
-
-$extraction | ConvertTo-Json -Depth 100 | Set-Content -Encoding UTF8 .\jin-complet.json
+# JSON normalisé uniquement : contrat jin-clean-extraction-v3.
+curl.exe --fail --show-error -H $auth -F "file=@$pdf" "${base}?view=clean"
 ```
 
-`GET` retourne `409` si aucune extraction complète n'a été enregistrée : les
-anciens imports peuvent ne contenir que la vue `clean`, qui ne permet pas de
-reconstituer l'OCR ou les tableaux. `POST` relit le PDF avec la version actuelle
-du moteur et renvoie le résultat sans remplacer l'extraction enregistrée, le PDF
-ou les annotations. Une relance peut donc différer du résultat d'origine. Une
-extraction échouée ou un moteur indisponible renvoie `502`; un document inconnu
-renvoie `404`. Les réponses contenant l'extraction ont `Cache-Control: no-store`.
+Les deux appels renvoient directement le JSON et ne créent ni document Studio,
+ni annotation, ni extraction enregistrée; aucun identifiant de document n'est
+nécessaire. Le traitement peut utiliser des fichiers temporaires, supprimés en
+fin de traitement normal ou en cas d'erreur; un arrêt brutal du processus peut
+empêcher ce nettoyage. Le résultat est uniquement envoyé au client : si celui-ci
+le redirige vers un fichier ou le journalise, ce stockage relève du client.
 
-Les nouveaux imports depuis l'interface Studio enregistrent le retour complet;
-la préannotation utilise toujours `normalized_output`. Les imports API doivent
-fournir le retour complet dans `extraction_json` pour rendre le `GET` disponible.
-Le contenu enregistré est fourni par le client et n'est pas une preuve d'origine.
-Avec une session navigateur, `POST` nécessite aussi l'en-tête CSRF habituel.
-Le JSON complet contient des données documentaires sensibles; protéger le jeton,
-le transport et les fichiers exportés. Seul `normalized_output` suit le schéma
-versionné `jin-clean-extraction-v3`; les autres champs reflètent le moteur utilisé.
+Un jeton machine Studio valide est obligatoire dans `Authorization: Bearer ...`,
+même en présence d'une session navigateur. Un administrateur peut le générer dans
+**Utilisateurs > Accès distant API / MCP > Générer / remplacer le jeton**. La
+rotation révoque immédiatement le jeton précédent pour ses clients. Les PDF sont
+limités à 100 Mio. Les réponses sont marquées `Cache-Control: no-store`; les
+erreurs comprennent `401`/`403` (accès), `413` (taille), `422` (PDF ou vue
+invalide) et `502` (moteur indisponible ou réponse incomplète). Les champs de
+formulaire `schema_json` et `document_type` sont facultatifs et transmis au
+moteur. Seul le JSON normalisé suit le schéma versionné `jin-clean-extraction-v3`;
+les autres champs du JSON complet reflètent le moteur utilisé.
+
+La route historique `/api/extract` ne bénéficie pas de cette protection Bearer;
+ne pas exposer l'instance directement sans protection réseau et reverse proxy.
+
+Les anciennes routes `/documents/{documentId}/extraction` restent disponibles
+pour les documents déjà enregistrés dans Studio. Leur `GET` renvoie `409` si
+seule une vue `clean` a été conservée; leur `POST` relit le PDF enregistré sans
+remplacer l'extraction ou les annotations. Elles sont distinctes de l'appel sans
+stockage ci-dessus. L'import dans l'interface d'annotation reste, lui, une action
+de stockage explicite et conserve la vue normalisée pour la préannotation.
 
 Exemple de création du dataset puis de mise en file d'un candidat :
 

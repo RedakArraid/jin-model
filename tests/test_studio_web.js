@@ -9,7 +9,7 @@ const vm = require('node:vm');
 const html = fs.readFileSync(path.join(__dirname, '../web/studio.html'), 'utf8');
 const js = fs.readFileSync(path.join(__dirname, '../web/studio.js'), 'utf8').replace(/\r\n/g, '\n');
 
-test('JIN Studio saves the full extraction and uses its normalized fields', async () => {
+test('JIN Studio imports the normalized extraction and reads full extractions correctly', async () => {
   const rootSource = js.match(/function studioExtractionRoot\(extraction\) \{[\s\S]*?\n\}/)?.[0];
   const extractSource = js.match(/async function extractWithJinModel\(file, filename = 'document\.pdf'\) \{[\s\S]*?\n\}/)?.[0];
   assert.ok(rootSource);
@@ -24,7 +24,7 @@ test('JIN Studio saves the full extraction and uses its normalized fields', asyn
   };
   vm.runInNewContext(`${rootSource}\n${extractSource}\nthis.root = studioExtractionRoot; this.extract = extractWithJinModel;`, context);
   const result = await context.extract('pdf', 'commande.pdf');
-  assert.equal(requests[0].url, '/api/extract');
+  assert.equal(requests[0].url, '/api/extract?view=clean');
   assert.equal(requests[0].options.method, 'POST');
   assert.equal(result.raw_text, 'OCR');
   assert.equal(context.root(result), result.normalized_output);
