@@ -9,6 +9,102 @@ const vm = require('node:vm');
 const html = fs.readFileSync(path.join(__dirname, '../web/studio.html'), 'utf8');
 const js = fs.readFileSync(path.join(__dirname, '../web/studio.js'), 'utf8').replace(/\r\n/g, '\n');
 
+test('named token expiration preserves local time and allows no expiration', () => {
+  const from = js.match(/function serviceTokenExpiryFromInput\(value\) \{[\s\S]*?\n\}/)?.[0];
+  const to = js.match(/function serviceTokenExpiryToInput\(value\) \{[\s\S]*?\n\}/)?.[0];
+  assert.ok(from && to);
+  const context = {};
+  vm.runInNewContext(`${from}\n${to}\nthis.from = serviceTokenExpiryFromInput; this.to = serviceTokenExpiryToInput;`, context);
+  assert.equal(context.from(''), null);
+  assert.equal(context.to(null), '');
+  const local = '2030-07-14T15:22:30';
+  assert.equal(context.to(context.from(local)), local);
+  assert.throws(() => context.from('not-a-date'), /invalide/);
+});
+
+test('named token actions update and revoke one identified token', async () => {
+  const update = js.match(/async function updateNamedServiceToken\(tokenId, expiration\) \{[\s\S]*?\n\}/)?.[0];
+  const revoke = js.match(/async function revokeNamedServiceToken\(tokenId, name\) \{[\s\S]*?\n\}/)?.[0];
+  assert.ok(update && revoke);
+  const calls = [];
+  let confirmed = false;
+  const context = {
+    api: async (url, options) => { calls.push({ url, options }); return {}; },
+    serviceTokenExpiryFromInput: value => value ? '2030-01-01T00:00:00Z' : null,
+    showMessage() {}, $: () => ({}), loadNamedServiceTokens: async () => {},
+    loadAuditEvents: async () => {}, window: { confirm: () => confirmed },
+  };
+  vm.runInNewContext(`${update}\n${revoke}\nthis.update = updateNamedServiceToken; this.revoke = revokeNamedServiceToken;`, context);
+  await context.update('id/1', '');
+  assert.equal(calls[0].url, '/admin/service-tokens/id%2F1');
+  assert.equal(calls[0].options.method, 'PATCH');
+  assert.deepEqual(JSON.parse(calls[0].options.body), { expiresAt: null });
+  await context.revoke('id/1', 'Client');
+  assert.equal(calls.length, 1);
+  confirmed = true;
+  await context.revoke('id/1', 'Client');
+  assert.equal(calls[1].url, '/admin/service-tokens/id%2F1/revoke');
+  assert.deepEqual(JSON.parse(calls[1].options.body), { confirm: true });
+});
+
+test('a created token remains available if refreshing the list fails', async () => {
+  const create = js.match(/async function createNamedServiceToken\(event\) \{[\s\S]*?\n\}/)?.[0];
+  assert.ok(create);
+  const elements = {
+    createServiceTokenButton: { disabled: false },
+    newServiceTokenName: { value: 'Client' }, newServiceTokenExpiry: { value: '' },
+    serviceTokenValue: { value: '', type: '' }, toggleServiceTokenButton: {},
+    createServiceTokenForm: { reset() {} }, serviceTokenMessage: {},
+  };
+  let message = '';
+  const context = {
+    $: id => elements[id], api: async () => ({ token: 'test-secret' }),
+    serviceTokenExpiryFromInput: () => null, renderConnectionConfigs() {},
+    loadNamedServiceTokens: async () => { throw new Error('network'); },
+    loadAuditEvents: async () => {}, showMessage: (_element, text) => { message = text; },
+  };
+  vm.runInNewContext(`${create}\nthis.create = createNamedServiceToken;`, context);
+  await context.create({ preventDefault() {} });
+  assert.equal(elements.serviceTokenValue.value, 'test-secret');
+  assert.equal(elements.createServiceTokenButton.disabled, false);
+  assert.match(message, /Jeton créé.*Copiez le secret/);
+});
+
+test('logging out clears the displayed token and refreshes the generated configurations', () => {
+  const clear = js.match(/function clearServiceTokenView\(\) \{[\s\S]*?\n\}/)?.[0];
+  const logout = js.match(/async function logout\(\) \{[\s\S]*?\n\}/)?.[0];
+  assert.ok(clear && logout);
+  assert.match(logout, /clearServiceTokenView\(\)/);
+  const elements = {
+    serviceTokenValue: { value: 'test-secret', type: 'text' },
+    toggleServiceTokenButton: { textContent: 'Masquer' },
+  };
+  let refreshed = false;
+  const context = { $: id => elements[id], renderConnectionConfigs: () => { refreshed = true; } };
+  vm.runInNewContext(`${clear}\nthis.clear = clearServiceTokenView;`, context);
+  context.clear();
+  assert.equal(elements.serviceTokenValue.value, '');
+  assert.equal(elements.serviceTokenValue.type, 'password');
+  assert.equal(elements.toggleServiceTokenButton.textContent, 'Afficher');
+  assert.equal(refreshed, true);
+});
+
+test('named token management degrades gracefully with an older API', async () => {
+  const load = js.match(/async function loadNamedServiceTokens\(\) \{[\s\S]*?\n\}/)?.[0];
+  assert.ok(load);
+  const button = { disabled: false };
+  let message = '';
+  const context = {
+    api: async () => { const error = new Error('not found'); error.status = 404; throw error; },
+    $: id => id === 'createServiceTokenButton' ? button : {},
+    showMessage: (_element, text) => { message = text; },
+  };
+  vm.runInNewContext(`${load}\nthis.load = loadNamedServiceTokens;`, context);
+  await context.load();
+  assert.equal(button.disabled, true);
+  assert.match(message, /mise à jour de l’API/);
+});
+
 test('JIN Studio imports the normalized extraction and reads full extractions correctly', async () => {
   const rootSource = js.match(/function studioExtractionRoot\(extraction\) \{[\s\S]*?\n\}/)?.[0];
   const extractSource = js.match(/async function extractWithJinModel\(file, filename = 'document\.pdf'\) \{[\s\S]*?\n\}/)?.[0];

@@ -86,23 +86,38 @@ VPN ou un pare-feu d'entreprise, complété par un reverse proxy HTTPS. Le jeton
 Bearer donne accès aux données d'annotation : il doit rester uniquement dans un
 coffre à secrets ou dans la configuration protégée du client MCP.
 
-Le secret généré peut être lu et renouvelé depuis le conteneur API :
+L'ancien jeton partagé reste utilisable pour ne pas interrompre les intégrations
+existantes. Ce jeton historique peut être lu et renouvelé depuis le conteneur API :
 
 ```powershell
 docker compose exec api python -m jin_runtime.studio_admin show-service-token
 docker compose exec api python -m jin_runtime.studio_admin rotate-service-token --confirm
 ```
 
-Un administrateur connecté peut aussi ouvrir **Utilisateurs**, puis
-**Accès distant API / MCP** et cliquer sur **Générer / remplacer le jeton**.
-Le nouveau secret n'est affiché qu'une fois et sa création révoque
-immédiatement l'ancien pour l'API et pour MCP lorsque
-`JIN_STUDIO_MCP_TOKEN` n'est pas défini. Cette opération est protégée par la session ADMIN et
-le contrôle CSRF, puis inscrite dans le journal d'activité. Même si le jeton
-actif vient initialement de `JIN_STUDIO_SERVICE_TOKEN`, le bouton reste actif
-dès que `JIN_STUDIO_SERVICE_TOKEN_FILE` est configuré. La génération crée alors
-un jeton géré par Studio dans ce fichier partagé ; il devient immédiatement
-prioritaire pour l'API et pour MCP lorsque celui-ci partage le jeton Studio.
+Un administrateur connecté peut ouvrir **Utilisateurs**, puis **Accès distant
+API / MCP**, et créer plusieurs jetons nommés, avec ou sans date d'expiration.
+Chaque secret est affiché une seule fois : le copier immédiatement dans un
+coffre sécurisé. Studio ne conserve que son empreinte SHA-256. La liste montre
+les noms, dates et états, jamais les secrets. L'expiration d'un jeton actif peut
+être modifiée ou supprimée; sa révocation est immédiate et définitive. Un jeton
+expiré ou révoqué ne peut pas être réactivé. Les autres jetons ne sont pas
+affectés. Les dates saisies dans l'interface utilisent le fuseau du navigateur;
+l'API attend une date ISO 8601 avec fuseau et la conserve en UTC.
+
+Chaque jeton nommé dispose des mêmes permissions de service que l'ancien jeton
+Studio, notamment lecture, annotation, validation et lancement d'entraînements;
+il ne donne pas les droits de gestion des utilisateurs ou des jetons. Il est
+accepté par l'API REST et, par défaut, le MCP partagé. Si `JIN_STUDIO_MCP_TOKEN`
+définit un secret MCP distinct, seul ce secret est accepté par MCP : les jetons
+nommés restent alors valables uniquement sur l'API REST. Le journal d'audit REST
+identifie le jeton nommé; les actions MCP conservent l'identité de service MCP.
+
+Le bouton **Remplacer le jeton historique** reste disponible séparément. Il
+révoque immédiatement cet ancien jeton, mais pas les jetons nommés; si MCP
+partage le jeton historique, ses clients utilisant l'ancien secret doivent être
+mis à jour. Toutes les opérations de gestion exigent une session ADMIN et le
+contrôle CSRF, et sont inscrites dans le journal d'activité. La rotation du jeton
+historique nécessite `JIN_STUDIO_SERVICE_TOKEN_FILE`.
 
 Ce même bloc **Accès distant API / MCP** contient un générateur de
 configuration. Renseigner l'adresse HTTPS ou VPN de la VM, puis générer un
@@ -120,11 +135,20 @@ proxy HTTPS. Le jeton collé n'est pas envoyé au serveur par ce générateur,
 mais il apparaît en clair dans la configuration produite : le fichier copié
 doit donc être protégé.
 
-Après rotation, mettre à jour tous les clients. Les deux façades utilisent :
+Après rotation du jeton historique, mettre à jour les clients qui l'utilisent.
+Les deux façades utilisent :
 
 - API REST : `https://<hôte>/api/studio` ;
 - MCP Streamable HTTP : `https://<hôte>/mcp` ;
 - authentification : `Authorization: Bearer <secret>`.
+
+Les jetons nommés peuvent aussi être administrés par une session ADMIN :
+`GET /api/studio/admin/service-tokens`, `POST /api/studio/admin/service-tokens`
+(`name`, `expiresAt` facultatif), `PATCH /api/studio/admin/service-tokens/{id}`
+(`expiresAt`, date ou `null`) et `POST /api/studio/admin/service-tokens/{id}/revoke`
+(`confirm: true`). Le secret ne figure que dans la réponse de création. Les
+mutations exigent le jeton CSRF de session; un jeton de service ne peut pas gérer
+d'autres jetons.
 
 Exemple de lecture REST :
 
@@ -158,9 +182,8 @@ empêcher ce nettoyage. Le résultat est uniquement envoyé au client : si celui
 le redirige vers un fichier ou le journalise, ce stockage relève du client.
 
 Un jeton machine Studio valide est obligatoire dans `Authorization: Bearer ...`,
-même en présence d'une session navigateur. Un administrateur peut le générer dans
-**Utilisateurs > Accès distant API / MCP > Générer / remplacer le jeton**. La
-rotation révoque immédiatement le jeton précédent pour ses clients. Les PDF sont
+même en présence d'une session navigateur. Un administrateur peut créer un jeton
+nommé dans **Utilisateurs > Accès distant API / MCP**. Les PDF sont
 limités à 100 Mio. Les réponses sont marquées `Cache-Control: no-store`; les
 erreurs comprennent `401`/`403` (accès), `413` (taille), `422` (PDF ou vue
 invalide) et `502` (moteur indisponible ou réponse incomplète). Les champs de

@@ -490,6 +490,13 @@ kbd { padding: 3px 6px; border: 1px solid #c8d0dd; border-bottom-width: 2px; bor
 .service-token-card { display: grid; grid-template-columns: minmax(260px, 1fr) auto; gap: 16px; align-items: center; margin-bottom: 20px; padding: 18px; border: 1px solid var(--line); border-radius: 12px; background: white; }
 .service-token-card h3 { margin: 0 0 5px; }
 .service-token-card p { margin: 4px 0; }
+.named-token-form { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(180px, 1fr) minmax(200px, .7fr) auto; gap: 12px; align-items: end; }
+.named-token-list-wrap { grid-column: 1 / -1; overflow-x: auto; }
+.named-token-table { width: 100%; min-width: 700px; border-collapse: collapse; font-size: 13px; }
+.named-token-table th, .named-token-table td { padding: 8px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: middle; }
+.named-token-table th { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+.named-token-table input { min-width: 185px; }
+.named-token-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .service-token-result { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(260px, 1fr) auto; gap: 12px; align-items: end; padding: 13px; border: 1px solid #8fb4ff; border-radius: 9px; background: #f4f7ff; }
 .service-token-result input { font-family: ui-monospace, monospace; }
 .service-token-privacy { grid-column: 1 / -1; }
@@ -555,7 +562,7 @@ kbd { padding: 3px 6px; border: 1px solid #c8d0dd; border-bottom-width: 2px; bor
   .line-item-group-actions { width: 100%; flex-wrap: wrap; }
   .pdf-help { flex-basis: 100%; text-align: left; }
   .section-header { align-items: flex-start; flex-direction: column; }
-  .login-form, .user-create-card, .service-token-card, .service-token-result, .connection-base-row { grid-template-columns: 1fr; }
+  .login-form, .user-create-card, .service-token-card, .service-token-result, .connection-base-row, .named-token-form { grid-template-columns: 1fr; }
   .service-token-result { grid-column: auto; }
   .section-tabs { overflow-x: auto; }
   .workflow-strip { grid-template-columns: 1fr; }

@@ -4,6 +4,7 @@ from __future__ import annotations
 import hmac
 import json
 import os
+from dataclasses import replace
 from typing import Any, Literal
 
 import httpx
@@ -81,17 +82,18 @@ def _client_ip(request: Request) -> str:
     return str(request.client.host if request.client else "")[:128]
 
 
-def _authenticate_bearer(request: Request) -> StudioPrincipal:
+def _authenticate_bearer(request: Request, repository: StudioStore) -> StudioPrincipal:
     expected = _configured_service_token()
     header = str(request.headers.get("authorization") or "").strip()
     scheme, _, supplied = header.partition(" ")
-    if (
-        expected
-        and scheme.lower() == "bearer"
-        and supplied
-        and hmac.compare_digest(supplied.strip(), expected)
-    ):
-        return service_principal()
+    if scheme.lower() == "bearer" and supplied:
+        supplied = supplied.strip()
+        token = repository.authenticate_service_token(supplied)
+        if token:
+            return replace(service_principal(), user_id=f"service:{token['tokenId']}",
+                           username=f"token:{token['name']}", display_name=token["name"])
+        if expected and hmac.compare_digest(supplied, expected):
+            return service_principal()
 
     raise HTTPException(
         status_code=401,
@@ -106,7 +108,7 @@ def _authenticate(request: Request, repository: StudioStore) -> StudioPrincipal:
         principal = repository.resolve_session(session_token)
         if principal is not None:
             return principal
-    return _authenticate_bearer(request)
+    return _authenticate_bearer(request, repository)
 
 
 def _authorize(
@@ -281,7 +283,7 @@ def create_studio_router(store: StudioStore | None = None) -> APIRouter:
         schema_json_value: str | None = Form(default=None, alias="schema_json"),
         document_type: str | None = Form(default=None),
     ) -> JSONResponse:
-        principal = _authenticate_bearer(request)
+        principal = _authenticate_bearer(request, repository)
         if not principal.allows("studio.read"):
             raise HTTPException(status_code=403, detail="Droit insuffisant pour cette action")
         pdf = await file.read(MAX_PDF_BYTES + 1)
@@ -708,6 +710,70 @@ def create_studio_router(store: StudioStore | None = None) -> APIRouter:
         if principal.auth_type != "session":
             raise HTTPException(status_code=403, detail="Une session ADMIN est requise")
         return service_token_status()
+
+    @router.get("/admin/service-tokens")
+    def list_named_service_tokens(request: Request) -> JSONResponse:
+        principal = _authorize(request, repository, "users.manage")
+        if principal.auth_type != "session":
+            raise HTTPException(status_code=403, detail="Une session ADMIN est requise")
+        items = repository.list_service_tokens()
+        return JSONResponse({"items": items, "count": len(items)}, headers={"Cache-Control": "no-store"})
+
+    @router.post("/admin/service-tokens", status_code=201)
+    async def create_named_service_token(request: Request) -> JSONResponse:
+        principal = _authorize(request, repository, "users.manage", csrf=True)
+        if principal.auth_type != "session":
+            raise HTTPException(status_code=403, detail="Une session ADMIN est requise")
+        payload = await _request_json_object(request, field="Jeton")
+        if set(payload) - {"name", "expiresAt"}:
+            raise HTTPException(status_code=422, detail="Champ de jeton inconnu")
+        name = payload.get("name")
+        if not isinstance(name, str):
+            raise HTTPException(status_code=422, detail="Le nom du jeton est requis")
+        try:
+            token = repository.create_service_token(
+                name=name, expires_at=payload.get("expiresAt"), created_by=principal.username,
+                audit_actor={"user_id": principal.user_id, "username": principal.username,
+                             "client_ip": _client_ip(request)},
+            )
+        except StudioSecurityError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return JSONResponse(token, status_code=201, headers={"Cache-Control": "no-store"})
+
+    @router.patch("/admin/service-tokens/{token_id}")
+    async def update_named_service_token(token_id: str, request: Request) -> dict[str, Any]:
+        principal = _authorize(request, repository, "users.manage", csrf=True)
+        if principal.auth_type != "session":
+            raise HTTPException(status_code=403, detail="Une session ADMIN est requise")
+        payload = await _request_json_object(request, field="Jeton")
+        if set(payload) != {"expiresAt"}:
+            raise HTTPException(status_code=422, detail="Le champ expiresAt est requis")
+        try:
+            token = repository.update_service_token_expiration(token_id, payload["expiresAt"])
+        except StudioNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Jeton introuvable") from exc
+        except StudioConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except StudioSecurityError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        _audit(repository, request, principal, "service_token.update_expiration", "service_token", token_id,
+               {"expiresAt": token["expiresAt"]})
+        return token
+
+    @router.post("/admin/service-tokens/{token_id}/revoke")
+    async def revoke_named_service_token(token_id: str, request: Request) -> dict[str, Any]:
+        principal = _authorize(request, repository, "users.manage", csrf=True)
+        if principal.auth_type != "session":
+            raise HTTPException(status_code=403, detail="Une session ADMIN est requise")
+        payload = await _request_json_object(request, field="Révocation du jeton")
+        if payload.get("confirm") is not True:
+            raise HTTPException(status_code=422, detail="La révocation doit être confirmée")
+        try:
+            token = repository.revoke_service_token(token_id)
+        except StudioNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Jeton introuvable") from exc
+        _audit(repository, request, principal, "service_token.revoke", "service_token", token_id)
+        return token
 
     @router.post("/admin/service-token/rotate")
     async def rotate_studio_service_token(request: Request) -> dict[str, Any]:

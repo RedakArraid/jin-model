@@ -294,9 +294,25 @@
           <div>
             <h3>Accès distant API / MCP</h3>
             <p id="serviceTokenStatus" class="muted-text">Chargement de l’état du jeton…</p>
-            <p class="muted-text">Le nouveau secret n’est affiché qu’une fois. Sa création révoque immédiatement l’ancien jeton API et, sauf configuration d’un secret MCP distinct, le jeton MCP.</p>
+            <p class="muted-text">Les jetons nommés sont indépendants. Le remplacement du jeton historique révoque uniquement ce dernier.</p>
           </div>
-          <button id="rotateServiceTokenButton" class="button danger" type="button">Générer / remplacer le jeton</button>
+          <button id="rotateServiceTokenButton" class="button secondary compact" type="button">Remplacer le jeton historique</button>
+          <form id="createServiceTokenForm" class="named-token-form">
+            <label>Nom du jeton
+              <input id="newServiceTokenName" required maxlength="120" autocomplete="off" placeholder="Ex. Intégration ERP" />
+            </label>
+            <label>Expiration facultative
+              <input id="newServiceTokenExpiry" type="datetime-local" step="1" />
+            </label>
+            <button id="createServiceTokenButton" class="button primary" type="submit">Créer le jeton</button>
+          </form>
+          <div class="named-token-list-wrap">
+            <table class="named-token-table">
+              <thead><tr><th>Nom</th><th>État</th><th>Créé le</th><th>Expiration</th><th>Actions</th></tr></thead>
+              <tbody id="namedServiceTokens"></tbody>
+            </table>
+            <p id="namedServiceTokensEmpty" class="muted-text hidden">Aucun jeton nommé.</p>
+          </div>
           <div id="serviceTokenResult" class="service-token-result">
             <label>Jeton pour la configuration
               <input id="serviceTokenValue" type="password" autocomplete="new-password" spellcheck="false" placeholder="Générez ou collez un jeton existant" />

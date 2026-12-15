@@ -47,6 +47,32 @@ def test_mcp_http_boundary_requires_bearer_token(tmp_path, monkeypatch):
     assert unauthorized.headers["www-authenticate"] == "Bearer"
 
 
+def test_named_tokens_work_for_shared_mcp_and_revoke_independently(tmp_path, monkeypatch):
+    for name in ("JIN_STUDIO_MCP_TOKEN", "JIN_STUDIO_SERVICE_TOKEN", "JIN_STUDIO_TOKEN",
+                 "JIN_FEEDBACK_TOKEN", "JIN_STUDIO_SERVICE_TOKEN_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("JIN_STUDIO_MCP_ALLOWED_HOSTS", "testserver,testserver:*")
+    store = StudioStore(tmp_path / "studio")
+    first = store.create_service_token(name="Client A", created_by="admin")
+    second = store.create_service_token(name="Client B", created_by="admin")
+    mcp_store = StudioStore(tmp_path / "studio")
+    app = create_http_app(create_mcp_server(mcp_store))
+    request = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {},
+        "clientInfo": {"name": "pytest", "version": "1"},
+    }}
+    with TestClient(app) as client:
+        assert client.get("/health").json()["tokenConfigured"] is True
+        assert client.post("/mcp", headers=_headers("invalid"), json=request).status_code == 401
+        assert client.post("/mcp", headers=_headers(first["token"]), json=request).status_code == 200
+        store.revoke_service_token(first["tokenId"])
+        assert client.post("/mcp", headers=_headers(first["token"]), json=request).status_code == 401
+        assert client.post("/mcp", headers=_headers(second["token"]), json=request).status_code == 200
+        monkeypatch.setenv("JIN_STUDIO_MCP_TOKEN", "dedicated-token")
+        assert client.post("/mcp", headers=_headers(second["token"]), json=request).status_code == 401
+        assert client.post("/mcp", headers=_headers("dedicated-token"), json=request).status_code == 200
+
+
 def test_mcp_lists_documents_and_saves_audited_draft(tmp_path, monkeypatch):
     monkeypatch.setenv("JIN_STUDIO_MCP_TOKEN", "mcp-test-secret")
     monkeypatch.setenv("JIN_STUDIO_MCP_ALLOWED_HOSTS", "testserver,testserver:*")

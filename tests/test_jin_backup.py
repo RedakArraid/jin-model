@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import hashlib
 import json
 import sqlite3
 import tarfile
@@ -118,6 +119,28 @@ def test_create_verify_and_restore_complete_backup(tmp_path: Path):
         assert database.execute(
             "SELECT revoked_at IS NOT NULL FROM studio_sessions"
         ).fetchone()[0] == 1
+
+
+def test_restored_backup_keeps_token_hash_and_snapshot_revocation_state(tmp_path: Path):
+    paths = _source_tree(tmp_path / "source")
+    secret = "jst-synthetic-secret-for-backup-test"
+    digest = hashlib.sha256(secret.encode()).hexdigest()
+    database_path = paths["studio_root"] / "studio.sqlite3"
+    with sqlite3.connect(database_path) as database:
+        database.execute("""CREATE TABLE studio_service_tokens (
+            token_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, revoked_at TEXT
+        )""")
+        database.execute("INSERT INTO studio_service_tokens VALUES (?, ?, NULL)", ("token-1", digest))
+    backup = create_backup(**paths)
+    with sqlite3.connect(database_path) as database:
+        database.execute("UPDATE studio_service_tokens SET revoked_at=? WHERE token_id=?",
+                         ("2026-12-15T12:00:00Z", "token-1"))
+    target = tmp_path / "restored"
+    restore_backup(backup, target_root=target, confirmation=RESTORE_CONFIRMATION)
+    restored = target / "data/studio/studio.sqlite3"
+    with sqlite3.connect(restored) as database:
+        assert database.execute("SELECT token_hash, revoked_at FROM studio_service_tokens").fetchone() == (digest, None)
+    assert secret.encode() not in restored.read_bytes()
 
 
 def test_reference_can_be_explicitly_excluded(tmp_path: Path):

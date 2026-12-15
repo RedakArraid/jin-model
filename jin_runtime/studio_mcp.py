@@ -10,6 +10,7 @@ from typing import Any
 from mcp.server import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.middleware import Middleware
 from starlette.responses import JSONResponse
@@ -43,8 +44,9 @@ def _mcp_token() -> str:
 class BearerTokenMiddleware:
     """Small static-token boundary for private/server-to-server MCP deployments."""
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, store: StudioStore | None = None) -> None:
         self.app = app
+        self.store = store
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or scope.get("path") == "/health":
@@ -53,7 +55,20 @@ class BearerTokenMiddleware:
         expected = _mcp_token()
         header = Headers(scope=scope).get("authorization", "")
         scheme, _, supplied = header.partition(" ")
-        if not expected:
+        dedicated = bool(str(os.getenv("JIN_STUDIO_MCP_TOKEN") or "").strip())
+        named = None
+        if not dedicated and self.store and scheme.lower() == "bearer" and supplied:
+            named = await run_in_threadpool(self.store.authenticate_service_token, supplied.strip())
+        if named:
+            await self.app(scope, receive, send)
+            return
+        named_configured = bool(
+            not dedicated and self.store and any(
+                token["status"] == "ACTIVE"
+                for token in await run_in_threadpool(self.store.list_service_tokens)
+            )
+        ) if not expected else False
+        if not expected and not named_configured:
             response = JSONResponse(
                 {"error": "JIN Studio MCP machine token is not configured"},
                 status_code=503,
@@ -131,6 +146,7 @@ def create_mcp_server(store: StudioStore | None = None) -> MCPServer:
             "dataset is created, a candidate is trained, evaluated and promoted."
         ),
     )
+    server._jin_studio_store = repository
 
     @server.tool()
     def get_workflow_status() -> dict[str, Any]:
@@ -424,6 +440,7 @@ def create_mcp_server(store: StudioStore | None = None) -> MCPServer:
 
 def create_http_app(server: MCPServer | None = None) -> Starlette:
     active_server = server or create_mcp_server()
+    token_store = getattr(active_server, "_jin_studio_store", None)
     security = TransportSecuritySettings(
         allowed_hosts=_csv_setting(
             "JIN_STUDIO_MCP_ALLOWED_HOSTS",
@@ -439,11 +456,18 @@ def create_http_app(server: MCPServer | None = None) -> Starlette:
     )
 
     async def health(_request: Any) -> JSONResponse:
+        named_configured = bool(
+            not str(os.getenv("JIN_STUDIO_MCP_TOKEN") or "").strip()
+            and token_store and any(
+                token["status"] == "ACTIVE"
+                for token in await run_in_threadpool(token_store.list_service_tokens)
+            )
+        )
         return JSONResponse(
             {
                 "status": "ok",
                 "service": "jin-studio-mcp",
-                "tokenConfigured": bool(_mcp_token()),
+                "tokenConfigured": bool(_mcp_token()) or named_configured,
             }
         )
 
@@ -454,7 +478,7 @@ def create_http_app(server: MCPServer | None = None) -> Starlette:
 
     return Starlette(
         routes=[Route("/health", health), Mount("/", app=mcp_app)],
-        middleware=[Middleware(BearerTokenMiddleware)],
+        middleware=[Middleware(BearerTokenMiddleware, store=token_store)],
         lifespan=lifespan,
     )
 

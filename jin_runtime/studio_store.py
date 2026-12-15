@@ -331,6 +331,16 @@ class StudioStore:
                 CREATE INDEX IF NOT EXISTS idx_studio_sessions_user
                     ON studio_sessions(user_id, expires_at DESC);
 
+                CREATE TABLE IF NOT EXISTS studio_service_tokens (
+                    token_id TEXT PRIMARY KEY,
+                    token_hash TEXT NOT NULL UNIQUE,
+                    name TEXT NOT NULL,
+                    created_by TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT,
+                    revoked_at TEXT
+                );
+
                 CREATE TABLE IF NOT EXISTS studio_audit_events (
                     event_id INTEGER PRIMARY KEY AUTOINCREMENT,
                     actor_user_id TEXT,
@@ -655,6 +665,126 @@ class StudioStore:
                    WHERE session_hash=? AND revoked_at IS NULL""",
                 (utc_now(), session_hash),
             )
+
+    @staticmethod
+    def _service_token_expiration(value: Any) -> str | None:
+        if value is None or value == "":
+            return None
+        if not isinstance(value, str):
+            raise StudioSecurityError("La date d'expiration doit être une date ISO 8601")
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            if parsed.tzinfo is None or parsed.utcoffset() is None:
+                raise StudioSecurityError("La date d'expiration doit inclure un fuseau horaire")
+            parsed = parsed.astimezone(timezone.utc)
+        except (ValueError, OverflowError) as exc:
+            raise StudioSecurityError("La date d'expiration doit être une date ISO 8601") from exc
+        if parsed <= datetime.now(timezone.utc):
+            raise StudioSecurityError("La date d'expiration doit être future")
+        return parsed.isoformat()
+
+    @staticmethod
+    def _service_token(row: sqlite3.Row) -> dict[str, Any]:
+        expires_at = row["expires_at"]
+        expired = bool(expires_at and datetime.fromisoformat(expires_at) <= datetime.now(timezone.utc))
+        status = "REVOKED" if row["revoked_at"] else "EXPIRED" if expired else "ACTIVE"
+        return {
+            "tokenId": row["token_id"], "name": row["name"],
+            "createdBy": row["created_by"], "createdAt": row["created_at"],
+            "expiresAt": expires_at, "revokedAt": row["revoked_at"], "status": status,
+        }
+
+    def create_service_token(
+        self, *, name: str, expires_at: Any = None, created_by: str,
+        audit_actor: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 120:
+            raise StudioSecurityError("Le nom du jeton doit contenir entre 1 et 120 caractères")
+        name = name.strip()
+        if any(ord(char) < 32 or ord(char) == 127 for char in name):
+            raise StudioSecurityError("Le nom du jeton contient un caractère interdit")
+        expiration = self._service_token_expiration(expires_at)
+        token = "jst_" + random_token()
+        token_id = "jtoken-" + uuid.uuid4().hex
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                """INSERT INTO studio_service_tokens
+                   (token_id, token_hash, name, created_by, created_at, expires_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (token_id, token_digest(token), name, str(created_by or "unknown")[:120], utc_now(), expiration),
+            )
+            if audit_actor is not None:
+                connection.execute(
+                    """INSERT INTO studio_audit_events
+                       (actor_user_id, actor_username, action, target_type, target_id,
+                        details_json, client_ip, created_at)
+                       VALUES (?, ?, 'service_token.create', 'service_token', ?, ?, ?, ?)""",
+                    (audit_actor.get("user_id") or None,
+                     str(audit_actor.get("username") or "unknown")[:120], token_id,
+                     _json({"name": name, "expiresAt": expiration}),
+                     str(audit_actor.get("client_ip") or "")[:128], utc_now()),
+                )
+            row = connection.execute(
+                "SELECT * FROM studio_service_tokens WHERE token_id=?", (token_id,)
+            ).fetchone()
+        return {**self._service_token(row), "token": token}
+
+    def list_service_tokens(self) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM studio_service_tokens ORDER BY created_at DESC, token_id DESC"
+            ).fetchall()
+        return [self._service_token(row) for row in rows]
+
+    def authenticate_service_token(self, token: str) -> dict[str, Any] | None:
+        if not str(token or "").startswith("jst_"):
+            return None
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM studio_service_tokens WHERE token_hash=?", (token_digest(token),)
+            ).fetchone()
+        if row is None:
+            return None
+        result = self._service_token(row)
+        return result if result["status"] == "ACTIVE" else None
+
+    def revoke_service_token(self, token_id: str) -> dict[str, Any]:
+        with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT * FROM studio_service_tokens WHERE token_id=?", (token_id,)
+            ).fetchone()
+            if row is None:
+                raise StudioNotFoundError(token_id)
+            if row["revoked_at"] is None:
+                connection.execute(
+                    "UPDATE studio_service_tokens SET revoked_at=? WHERE token_id=? AND revoked_at IS NULL",
+                    (utc_now(), token_id),
+                )
+                row = connection.execute(
+                    "SELECT * FROM studio_service_tokens WHERE token_id=?", (token_id,)
+                ).fetchone()
+        return self._service_token(row)
+
+    def update_service_token_expiration(self, token_id: str, expires_at: Any) -> dict[str, Any]:
+        expiration = self._service_token_expiration(expires_at)
+        with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT * FROM studio_service_tokens WHERE token_id=?", (token_id,)
+            ).fetchone()
+            if row is None:
+                raise StudioNotFoundError(token_id)
+            if self._service_token(row)["status"] != "ACTIVE":
+                raise StudioConflictError("Un jeton révoqué ou expiré ne peut pas être réactivé")
+            connection.execute(
+                "UPDATE studio_service_tokens SET expires_at=? WHERE token_id=? AND revoked_at IS NULL",
+                (expiration, token_id),
+            )
+            row = connection.execute(
+                "SELECT * FROM studio_service_tokens WHERE token_id=?", (token_id,)
+            ).fetchone()
+        return self._service_token(row)
 
     def record_audit(
         self,

@@ -24,6 +24,11 @@ cohérente même si l'API est démarrée. Les fichiers sont empaquetés avec un
 manifeste, leur taille et leur somme SHA-256. `verify` contrôle les sommes, les
 archives, les chemins internes et `PRAGMA quick_check` sur SQLite.
 
+La base sauvegarde les empreintes et états des jetons nommés, pas leurs secrets.
+Une restauration rétablit les états à la date de la sauvegarde : un jeton révoqué
+depuis cette date peut redevenir valide. Après restauration, vérifier et révoquer
+les jetons nécessaires avant de rétablir l'accès réseau.
+
 Ne sont volontairement jamais copiés : `.env`, les secrets et le jeton de
 service Studio. Celui-ci est régénéré après restauration. Les comptes et mots
 de passe restent conservés, mais toutes les sessions actives sont révoquées à

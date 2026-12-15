@@ -672,6 +672,7 @@ async function enterStudio(user) {
     loadUsers(),
     loadAuditEvents(),
     loadServiceTokenStatus(),
+    loadNamedServiceTokens(),
   ]);
   if (!state.trainingPoll) {
     state.trainingPoll = window.setInterval(() => {
@@ -739,6 +740,7 @@ async function logout() {
   connectionBadge.textContent = 'Non connecté';
   connectionBadge.className = 'badge muted';
   passwordInput.value = '';
+  clearServiceTokenView();
 }
 
 async function changeOwnPassword() {
@@ -2805,18 +2807,142 @@ const roleLabels = {
   ADMIN: 'Administration',
 };
 
+function serviceTokenExpiryFromInput(value) {
+  if (!value) return null;
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) throw new Error('Date d’expiration invalide.');
+  return date.toISOString();
+}
+
+function serviceTokenExpiryToInput(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return '';
+  const pad = number => String(number).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+    + `T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+async function loadNamedServiceTokens() {
+  let payload;
+  try {
+    payload = await api('/admin/service-tokens');
+  } catch (error) {
+    if (error.status !== 404) throw error;
+    $('createServiceTokenButton').disabled = true;
+    showMessage($('serviceTokenMessage'), 'La gestion des jetons nommés nécessite la mise à jour de l’API.', 'error');
+    return;
+  }
+  $('createServiceTokenButton').disabled = false;
+  const container = $('namedServiceTokens');
+  container.replaceChildren();
+  const items = payload.items || [];
+  $('namedServiceTokensEmpty').classList.toggle('hidden', items.length > 0);
+  for (const token of items) {
+    const row = document.createElement('tr');
+    for (const value of [token.name, { ACTIVE: 'Actif', EXPIRED: 'Expiré', REVOKED: 'Révoqué' }[token.status] || token.status,
+      token.createdAt ? new Date(token.createdAt).toLocaleString('fr-FR') : '—']) {
+      const cell = document.createElement('td');
+      cell.textContent = value;
+      row.appendChild(cell);
+    }
+    const expirationCell = document.createElement('td');
+    const expiration = document.createElement('input');
+    expiration.type = 'datetime-local';
+    expiration.step = '1';
+    expiration.value = serviceTokenExpiryToInput(token.expiresAt);
+    expiration.setAttribute('aria-label', `Expiration du jeton ${token.name}`);
+    expiration.disabled = token.status !== 'ACTIVE';
+    expirationCell.appendChild(expiration);
+    row.appendChild(expirationCell);
+    const actionCell = document.createElement('td');
+    const actions = document.createElement('div');
+    actions.className = 'named-token-actions';
+    if (token.status === 'ACTIVE') {
+      const update = document.createElement('button');
+      update.type = 'button';
+      update.className = 'button secondary compact';
+      update.textContent = 'Modifier la date';
+      update.addEventListener('click', () => updateNamedServiceToken(token.tokenId, expiration.value));
+      actions.appendChild(update);
+    }
+    if (token.status !== 'REVOKED') {
+      const revoke = document.createElement('button');
+      revoke.type = 'button';
+      revoke.className = 'button danger compact';
+      revoke.textContent = 'Révoquer';
+      revoke.addEventListener('click', () => revokeNamedServiceToken(token.tokenId, token.name));
+      actions.appendChild(revoke);
+    }
+    actionCell.appendChild(actions);
+    row.appendChild(actionCell);
+    container.appendChild(row);
+  }
+}
+
+async function createNamedServiceToken(event) {
+  event.preventDefault();
+  const button = $('createServiceTokenButton');
+  button.disabled = true;
+  let created = false;
+  try {
+    const token = await api('/admin/service-tokens', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: $('newServiceTokenName').value.trim(),
+        expiresAt: serviceTokenExpiryFromInput($('newServiceTokenExpiry').value) }),
+    });
+    $('serviceTokenValue').value = token.token;
+    created = true;
+    $('serviceTokenValue').type = 'password';
+    $('toggleServiceTokenButton').textContent = 'Afficher';
+    $('createServiceTokenForm').reset();
+    renderConnectionConfigs();
+    showMessage($('serviceTokenMessage'), 'Jeton créé. Copiez-le maintenant : il ne sera plus affiché.', 'success');
+    await Promise.all([loadNamedServiceTokens(), loadAuditEvents()]);
+  } catch (error) {
+    showMessage($('serviceTokenMessage'), created
+      ? 'Jeton créé, mais la liste n’a pas pu être actualisée. Copiez le secret maintenant.'
+      : error.message, 'error');
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function updateNamedServiceToken(tokenId, expiration) {
+  try {
+    await api(`/admin/service-tokens/${encodeURIComponent(tokenId)}`, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expiresAt: serviceTokenExpiryFromInput(expiration) }),
+    });
+    showMessage($('serviceTokenMessage'), 'Expiration mise à jour.', 'success');
+    await Promise.all([loadNamedServiceTokens(), loadAuditEvents()]);
+  } catch (error) { showMessage($('serviceTokenMessage'), error.message, 'error'); }
+}
+
+async function revokeNamedServiceToken(tokenId, name) {
+  if (!window.confirm(`Révoquer le jeton « ${name} » ? Cette action est définitive.`)) return;
+  try {
+    await api(`/admin/service-tokens/${encodeURIComponent(tokenId)}/revoke`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirm: true }),
+    });
+    showMessage($('serviceTokenMessage'), 'Jeton révoqué.', 'success');
+    await Promise.all([loadNamedServiceTokens(), loadAuditEvents()]);
+  } catch (error) { showMessage($('serviceTokenMessage'), error.message, 'error'); }
+}
+
 async function loadServiceTokenStatus() {
   const status = await api('/admin/service-token');
   const label = $('serviceTokenStatus');
   const button = $('rotateServiceTokenButton');
   if (status.source === 'environment') {
     label.textContent = status.rotatable
-      ? 'Un jeton issu de la configuration est actif. Vous pouvez le remplacer ici par un jeton géré par JIN Studio.'
-      : 'Un jeton issu de la configuration est actif, mais le stockage partagé des jetons Studio n’est pas configuré.';
+      ? 'Un jeton historique issu de la configuration est actif. Vous pouvez le remplacer ici.'
+      : 'Un jeton historique issu de la configuration est actif, mais son stockage partagé n’est pas configuré.';
   } else if (status.configured) {
-    label.textContent = 'Jeton partagé actif, stocké dans le volume sécurisé de JIN Studio.';
+    label.textContent = 'Jeton historique partagé actif, stocké dans le volume sécurisé de JIN Studio.';
   } else {
-    label.textContent = 'Aucun jeton machine configuré.';
+    label.textContent = 'Aucun jeton historique configuré.';
   }
   if (!status.mcpShared) {
     label.textContent += ' MCP utilise un jeton distinct géré par la configuration de la VM.';
@@ -2827,7 +2953,7 @@ async function loadServiceTokenStatus() {
 
 async function rotateServiceTokenFromUi() {
   const accepted = window.confirm(
-    'Créer un nouveau jeton révoquera immédiatement le précédent. Continuer ?',
+    'Remplacer le jeton historique révoquera immédiatement le précédent. Les jetons nommés ne seront pas affectés. Continuer ?',
   );
   if (!accepted) return;
   try {
@@ -2863,11 +2989,15 @@ async function copyServiceToken() {
   }
 }
 
-function hideServiceToken() {
+function clearServiceTokenView() {
   $('serviceTokenValue').value = '';
   $('serviceTokenValue').type = 'password';
   $('toggleServiceTokenButton').textContent = 'Afficher';
   renderConnectionConfigs();
+}
+
+function hideServiceToken() {
+  clearServiceTokenView();
   showMessage($('serviceTokenMessage'), 'Jeton effacé de cette page. Le jeton actif côté serveur n’a pas été révoqué.', 'success');
 }
 
@@ -3091,6 +3221,7 @@ $('logoutButton').addEventListener('click', logout);
 $('changePasswordButton').addEventListener('click', changeOwnPassword);
 $('createUserForm').addEventListener('submit', createUser);
 $('refreshAuditButton').addEventListener('click', () => loadAuditEvents().catch(error => showMessage($('userMessage'), error.message, 'error')));
+$('createServiceTokenForm').addEventListener('submit', createNamedServiceToken);
 $('rotateServiceTokenButton').addEventListener('click', rotateServiceTokenFromUi);
 $('copyServiceTokenButton').addEventListener('click', copyServiceToken);
 $('toggleServiceTokenButton').addEventListener('click', toggleServiceTokenVisibility);
