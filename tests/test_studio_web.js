@@ -7,7 +7,31 @@ const { test } = require('node:test');
 const vm = require('node:vm');
 
 const html = fs.readFileSync(path.join(__dirname, '../web/studio.html'), 'utf8');
-const js = fs.readFileSync(path.join(__dirname, '../web/studio.js'), 'utf8');
+const js = fs.readFileSync(path.join(__dirname, '../web/studio.js'), 'utf8').replace(/\r\n/g, '\n');
+
+test('JIN Studio saves the full extraction and uses its normalized fields', async () => {
+  const rootSource = js.match(/function studioExtractionRoot\(extraction\) \{[\s\S]*?\n\}/)?.[0];
+  const extractSource = js.match(/async function extractWithJinModel\(file, filename = 'document\.pdf'\) \{[\s\S]*?\n\}/)?.[0];
+  assert.ok(rootSource);
+  assert.ok(extractSource);
+  const requests = [];
+  const context = {
+    FormData: class { append() {} },
+    fetch: async (url, options) => {
+      requests.push({ url, options });
+      return { ok: true, json: async () => ({ normalized_output: { order: {} }, raw_text: 'OCR' }) };
+    },
+  };
+  vm.runInNewContext(`${rootSource}\n${extractSource}\nthis.root = studioExtractionRoot; this.extract = extractWithJinModel;`, context);
+  const result = await context.extract('pdf', 'commande.pdf');
+  assert.equal(requests[0].url, '/api/extract');
+  assert.equal(requests[0].options.method, 'POST');
+  assert.equal(result.raw_text, 'OCR');
+  assert.equal(context.root(result), result.normalized_output);
+  const legacy = { order: {} };
+  assert.equal(context.root(legacy), legacy);
+  assert.match(js, /visit\(studioExtractionRoot\(extraction\), ''\)/);
+});
 
 test('JIN Studio contains every static DOM id used by its frontend', () => {
   const ids = new Set([...html.matchAll(/id="([^"]+)"/g)].map(match => match[1]));

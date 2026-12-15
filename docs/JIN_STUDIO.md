@@ -134,6 +134,44 @@ Invoke-RestMethod "https://jin.exemple/api/studio/status" -Headers $headers
 Invoke-RestMethod "https://jin.exemple/api/studio/documents?limit=100" -Headers $headers
 ```
 
+### Retour complet JIN-model
+
+Pour un document Studio existant, le contrat REST suivant renvoie directement
+le JSON complet de `/extract`, y compris `raw_text`, `tables`, les extractions
+métier, la décision de qualité et `normalized_output` :
+
+```powershell
+$headers = @{ Authorization = "Bearer $env:JIN_STUDIO_REMOTE_TOKEN" }
+$base = "http://127.0.0.1:8080/api/studio"
+$documentId = "jdoc-remplacer-par-identifiant"
+
+# Lire l'extraction complète enregistrée lors de l'import, si disponible.
+$extraction = Invoke-RestMethod "$base/documents/$documentId/extraction" -Headers $headers
+
+# Relancer explicitement JIN-model sur le PDF enregistré.
+$extraction = Invoke-RestMethod "$base/documents/$documentId/extraction" `
+  -Method Post -Headers $headers
+
+$extraction | ConvertTo-Json -Depth 100 | Set-Content -Encoding UTF8 .\jin-complet.json
+```
+
+`GET` retourne `409` si aucune extraction complète n'a été enregistrée : les
+anciens imports peuvent ne contenir que la vue `clean`, qui ne permet pas de
+reconstituer l'OCR ou les tableaux. `POST` relit le PDF avec la version actuelle
+du moteur et renvoie le résultat sans remplacer l'extraction enregistrée, le PDF
+ou les annotations. Une relance peut donc différer du résultat d'origine. Une
+extraction échouée ou un moteur indisponible renvoie `502`; un document inconnu
+renvoie `404`. Les réponses contenant l'extraction ont `Cache-Control: no-store`.
+
+Les nouveaux imports depuis l'interface Studio enregistrent le retour complet;
+la préannotation utilise toujours `normalized_output`. Les imports API doivent
+fournir le retour complet dans `extraction_json` pour rendre le `GET` disponible.
+Le contenu enregistré est fourni par le client et n'est pas une preuve d'origine.
+Avec une session navigateur, `POST` nécessite aussi l'en-tête CSRF habituel.
+Le JSON complet contient des données documentaires sensibles; protéger le jeton,
+le transport et les fichiers exportés. Seul `normalized_output` suit le schéma
+versionné `jin-clean-extraction-v3`; les autres champs reflètent le moteur utilisé.
+
 Exemple de création du dataset puis de mise en file d'un candidat :
 
 ```powershell

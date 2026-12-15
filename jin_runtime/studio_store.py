@@ -815,9 +815,14 @@ class StudioStore:
         }
 
     def list_documents(
-        self, *, status: str = "", limit: int = 200, offset: int = 0
+        self, *, status: str = "", limit: int = 200, offset: int = 0,
+        include_extraction: bool = True,
     ) -> list[dict[str, Any]]:
-        query = "SELECT * FROM studio_documents"
+        query = (
+            "SELECT * FROM studio_documents" if include_extraction else
+            "SELECT document_id, filename, pdf_sha256, status, source_json, "
+            "created_at, updated_at, NULL AS extraction_json FROM studio_documents"
+        )
         params: list[Any] = []
         if status:
             query += " WHERE status=?"
@@ -827,10 +832,14 @@ class StudioStore:
         params.append(max(0, int(offset)))
         with self._connect() as connection:
             rows = connection.execute(query, params).fetchall()
-            return [
+            documents = [
                 self._document(row, self._latest_annotation(connection, row["document_id"]))
                 for row in rows
             ]
+            if not include_extraction:
+                for document in documents:
+                    document.pop("extraction", None)
+            return documents
 
     def _row(self, connection: sqlite3.Connection, document_id: str) -> sqlite3.Row:
         row = connection.execute(

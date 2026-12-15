@@ -164,7 +164,9 @@ def create_mcp_server(store: StudioStore | None = None) -> MCPServer:
         offset: int = 0,
     ) -> dict[str, Any]:
         """List Studio documents, optionally filtered by state and campaign."""
-        documents = repository.list_documents(status=status, limit=limit, offset=offset)
+        documents = repository.list_documents(
+            status=status, limit=limit, offset=offset, include_extraction=False,
+        )
         scanned = len(documents)
         if campaign_id:
             documents = [

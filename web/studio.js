@@ -242,6 +242,12 @@ function firstFramedFieldIndex(fields) {
   return index >= 0 ? index : (fields.length ? 0 : -1);
 }
 
+function studioExtractionRoot(extraction) {
+  return extraction?.normalized_output && typeof extraction.normalized_output === 'object'
+    && !Array.isArray(extraction.normalized_output)
+    ? extraction.normalized_output : extraction;
+}
+
 function extractFields(extraction) {
   const found = [];
   const seen = new Set();
@@ -327,7 +333,7 @@ function extractFields(extraction) {
     }
   }
 
-  visit(extraction, '');
+  visit(studioExtractionRoot(extraction), '');
   return lineItemTools.deduplicate(found);
 }
 
@@ -852,7 +858,7 @@ function finishDocumentOpening() {
 async function extractWithJinModel(file, filename = 'document.pdf') {
   const extractionForm = new FormData();
   extractionForm.append('file', file, filename);
-  const response = await fetch('/api/extract?view=clean', {
+  const response = await fetch('/api/extract', {
     method: 'POST',
     body: extractionForm,
     credentials: 'same-origin',

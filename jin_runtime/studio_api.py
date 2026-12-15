@@ -6,6 +6,7 @@ import json
 import os
 from typing import Any
 
+import httpx
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
@@ -31,6 +32,26 @@ from jin_runtime.studio_service_auth import (
 )
 from jin_runtime.studio_region_text import StudioRegionError, extract_pdf_region_text
 from jin_runtime.studio_store import StudioConflictError, StudioNotFoundError, StudioStore
+
+
+_FULL_EXTRACTION_RESPONSE = {
+    "description": "Complete JIN-model extraction, including the canonical normalized output.",
+    "content": {"application/json": {"schema": {
+        "type": "object",
+        "required": ["normalized_output"],
+        "properties": {"normalized_output": {"type": "object"}},
+        "anyOf": [{"required": [key]} for key in ("raw_text", "pages", "tables")],
+        "additionalProperties": True,
+    }}},
+}
+
+
+def _is_full_extraction(extraction: Any) -> bool:
+    return (
+        isinstance(extraction, dict)
+        and isinstance(extraction.get("normalized_output"), dict)
+        and any(key in extraction for key in ("raw_text", "pages", "tables"))
+    )
 
 
 def _configured_service_token() -> str:
@@ -311,7 +332,7 @@ def create_studio_router(store: StudioStore | None = None) -> APIRouter:
     @router.get("/documents")
     def list_documents(request: Request, status: str = "", limit: int = 200) -> dict[str, Any]:
         _authorize(request, repository, "studio.read")
-        documents = repository.list_documents(status=status, limit=limit)
+        documents = repository.list_documents(status=status, limit=limit, include_extraction=False)
         summaries = [
             {key: value for key, value in document.items() if key != "extraction"}
             for document in documents
@@ -325,6 +346,58 @@ def create_studio_router(store: StudioStore | None = None) -> APIRouter:
             return repository.get_document(document_id)
         except StudioNotFoundError as exc:
             raise HTTPException(status_code=404, detail="Studio document not found") from exc
+
+    @router.get("/documents/{document_id}/extraction", responses={
+        200: _FULL_EXTRACTION_RESPONSE,
+        409: {"description": "No full extraction is stored for this document."},
+    })
+    def get_document_extraction(document_id: str, request: Request) -> JSONResponse:
+        _authorize(request, repository, "studio.read")
+        try:
+            document = repository.get_document(document_id)
+        except StudioNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Studio document not found") from exc
+        extraction = document.get("extraction") or {}
+        if not _is_full_extraction(extraction):
+            raise HTTPException(
+                status_code=409,
+                detail="Extraction complète non enregistrée ; relancer l'extraction du document",
+            )
+        return JSONResponse(extraction, headers={"Cache-Control": "no-store"})
+
+    @router.post("/documents/{document_id}/extraction", responses={
+        200: _FULL_EXTRACTION_RESPONSE,
+        502: {"description": "JIN-model did not return a full extraction."},
+    })
+    async def extract_studio_document(document_id: str, request: Request) -> JSONResponse:
+        principal = _authorize(request, repository, "studio.read", csrf=True)
+        try:
+            document = repository.get_document(document_id)
+            pdf_path = repository.pdf_path(document_id)
+        except StudioNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Studio document not found") from exc
+        try:
+            transport = httpx.ASGITransport(app=request.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://jin-runtime") as client:
+                with pdf_path.open("rb") as pdf:
+                    response = await client.post(
+                        "/extract",
+                        files={"file": (document["filename"], pdf, "application/pdf")},
+                        timeout=None,
+                    )
+        except (OSError, httpx.HTTPError) as exc:
+            raise HTTPException(status_code=502, detail="Extraction JIN-model indisponible") from exc
+        if response.status_code != 200:
+            raise HTTPException(status_code=502, detail="Extraction JIN-model impossible")
+        try:
+            extraction = response.json()
+        except ValueError as exc:
+            raise HTTPException(status_code=502, detail="Réponse JIN-model non JSON") from exc
+        if not _is_full_extraction(extraction):
+            raise HTTPException(status_code=502, detail="Réponse JIN-model incomplète")
+        _audit(repository, request, principal, "document.extract", "document", document_id,
+               {"saved": False})
+        return JSONResponse(extraction, headers={"Cache-Control": "no-store"})
 
     @router.get("/documents/{document_id}/pdf")
     def get_document_pdf(document_id: str, request: Request) -> FileResponse:
