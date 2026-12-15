@@ -597,6 +597,31 @@ class WeakFieldReconciliationTests(unittest.TestCase):
         self.assertNotIn("93711", selected["formatted_address"])
         self.assertNotIn("DRANCY", selected["formatted_address"].upper())
 
+    def test_invoice_instruction_interleaved_with_city_does_not_override_geometry(self):
+        payload = base_payload()
+        payload["raw_text"] = (
+            "COMMANDE FOURNISSEUR\nAdresse de livraison\n"
+            "PUYBARET CENTRE LOGISTIQUE 25 RUE BOIS SAINT MICHEL "
+            "19200 FRANCE USSEL Merci de nous adresser vos factures\n"
+        )
+        payload["weak_field_suggestions"]["address_candidates"] = [
+            ship_candidate(
+                "PUYBARET CENTRE LOGISTIQUE", "25", "RUE", "BOIS SAINT MICHEL",
+                "19200", "USSEL",
+            ),
+        ]
+
+        out = reconcile_weak_fields(payload)
+        source_candidates = out["weak_field_suggestions"]["source_text_address_candidates"]
+        self.assertEqual(len(source_candidates), 1)
+        self.assertIn("MERCI DE NOUS", source_candidates[0]["components"]["city"].upper())
+        selected = next(
+            item for item in out["business_extractions"]["purchase_order"]["business_addresses"]
+            if item["role"] == "ship_to"
+        )
+        self.assertEqual(selected["address"]["city"], "USSEL")
+        self.assertNotIn("factures", selected["formatted_address"].lower())
+
     def test_second_numbered_street_is_not_appended_to_delivery_street(self):
         payload = base_payload()
         clean = ship_candidate(

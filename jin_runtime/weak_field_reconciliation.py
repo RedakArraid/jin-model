@@ -247,6 +247,9 @@ def _source_candidate_crosses_address_columns(candidate: dict[str, Any]) -> bool
     locality postcodes in one candidate are strong evidence that billing and
     delivery columns were interleaved by the PDF text layer.
     """
+    city = _norm((candidate.get("components") or {}).get("city"))
+    if re.search(r"\bMERCI DE NOUS\b", city):
+        return True
     text = " | ".join(str(value) for value in (
         candidate.get("source_text"),
         candidate.get("formatted_address_suggestion"),

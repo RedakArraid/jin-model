@@ -891,7 +891,7 @@ def extract_totals(rows: list[TextRow], default_currency: str = "EUR") -> Totals
         ("total_net", r"(?:net\s*total|total\s*(?:h\.?t\.?|hors\s+taxes?)|netto)\s*[: ]+([^\n]+)$"),
         ("subtotal", r"(?:sub\s*total|sous[- ]?total|zwischensumme)\s*[: ]+([^\n]+)$"),
         ("total_vat", r"(?:vat|t\.?v\.?a\.?|mwst)\s*(?:total)?\s*[: ]+([^\n]+)$"),
-        ("total_tax", r"(?:tax|taxe)\s*(?:total)?\s*[: ]+([^\n]+)$"),
+        ("total_tax", r"\b(?:tax|taxe)\s*(?:total)?\s*[: ]+([^\n]+)$"),
         ("total_shipping", r"(?:shipping|freight|transport|port)\s*[: ]+([^\n]+)$"),
     ]
     for row in rows:

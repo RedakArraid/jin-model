@@ -1389,9 +1389,13 @@ def _extract_geometry_table_items_v46(pages, config: dict, default_currency: str
                         r"^pour\s+.+?\s*/\s*(?:cmde|commande)\s+[^/]+\s*/\s*ref\s*:",
                         folded_cont,
                     ))
+                    standalone_order_reference=bool(re.match(
+                        r"^pour\s+(?:cmde|commande)\b",
+                        folded_cont,
+                    ))
                     if commercial_note:
                         continue
-                    if next_order_heading:
+                    if next_order_heading or standalone_order_reference:
                         current=None
                         continue
                     if footer_or_instruction:
@@ -5943,7 +5947,7 @@ def _explicit_charge_kind_v62(text: str | None) -> str | None:
         return None
     if (
         re.search(r"(?<![a-z0-9])(?:deee|d3ee|weee)(?=$|[\s_./:+-]|\d)", low)
-        or re.search(r"\beco[- ]?(?:partici?pation|contribution|mobilier)\b", low)
+        or re.search(r"\beco[- ]?(?:partici?pation|contribution|mobilier)\b|\becotaxe\b", low)
         or re.search(r"\bcontribution\s+rep\b", low)
     ):
         return "environmental_fee"
@@ -8884,6 +8888,18 @@ def _merge_explicit_page_charges_v63(po, pages, config: dict):
                     if not values:
                         continue
             amount = max(values, key=lambda item: item[0])[1]
+            if (kind == "environmental_fee"
+                    and re.search(r"\beco[- ]?taxes?\b", low)
+                    and row.bbox[1] > page.height * 0.70):
+                detail_fees = [
+                    charge for charge in existing
+                    if charge.charge_type == "environmental_fee"
+                    and charge.page == page.page
+                    and charge.parent_line_number
+                    and charge.amount is not None
+                ]
+                if len(detail_fees) >= 2 and abs(sum(float(charge.amount) for charge in detail_fees) - amount) <= 0.01:
+                    continue
             if duplicate(kind, page.page, amount, row):
                 continue
             ordered = sorted(row.words, key=lambda word: word.bbox[0])

@@ -109,6 +109,35 @@ def _page(rows, number=1):
                       words=words, confidence=1.0)
 
 
+def test_ecotax_summary_does_not_become_tax_or_duplicate_line_fees():
+    page = _page([(710, [("EcoTaxe", 400, 450), (":", 452, 454), ("29,02", 500, 530)])])
+    charges = [
+        AdditionalCharge(charge_type="environmental_fee", page=1, parent_line_number=str(index), amount=amount)
+        for index, amount in enumerate((7.69, 1.81, 7.69, 1.81, 10.02), 1)
+    ]
+    po = SimpleNamespace(lines=[], additional_charges=charges, totals=Totals(currency="EUR"))
+
+    assert extract_totals(all_rows([page])).total_tax is None
+    po, recovered = _merge_explicit_page_charges_v63(po, [page], {})
+    assert recovered == {}
+    assert len(po.additional_charges) == 5
+    assert sum(charge.amount for charge in po.additional_charges) == 29.02
+
+
+def test_ecotax_without_detail_is_retained_and_generic_tax_still_extracted():
+    page = _page([
+        (710, [("EcoTaxe", 400, 450), (":", 452, 454), ("29,02", 500, 530)]),
+        (730, [("Taxe", 400, 450), (":", 452, 454), ("12,00", 500, 530)]),
+    ])
+    po = SimpleNamespace(lines=[], additional_charges=[], totals=Totals(currency="EUR"))
+
+    assert extract_totals(all_rows([page])).total_tax == 12.0
+    po, _ = _merge_explicit_page_charges_v63(po, [page], {})
+    assert [(charge.charge_type, charge.amount) for charge in po.additional_charges] == [
+        ("environmental_fee", 29.02), ("tax", 12.0),
+    ]
+
+
 def test_no_cde_column_excludes_depot_and_supplier_codes():
     page = _page([
         (70, [("COMMANDE", 99, 153), ("ACHAT", 154, 185)]),
@@ -531,6 +560,22 @@ def test_next_suborder_heading_does_not_extend_previous_product_description():
     assert len(lines) == 2
     assert lines[0].description == "Mise en service interieures"
     assert lines[1].description == "PAC AIR/AIR"
+
+
+def test_standalone_order_reference_does_not_extend_previous_product_description():
+    page = _page([
+        (180, [("Reference", 10, 65), ("Designation", 90, 160),
+               ("Quantite", 325, 365), ("PU", 445, 475), ("Montant", 530, 580)]),
+        (220, [("7736200422", 10, 75), ("GROUPE EXTERIEUR", 90, 210),
+               ("1,00", 335, 365), ("640,00", 450, 480), ("640,00", 550, 580)]),
+        (240, [("Pour", 90, 113), ("Cmde", 118, 150), ("996", 155, 180), ("709", 185, 210)]),
+        (260, [("7733704057", 10, 75), ("PAC AIR/AIR", 90, 165),
+               ("1,00", 335, 365), ("1011,47", 450, 488), ("1011,47", 540, 580)]),
+    ])
+
+    lines, _ = _extract_geometry_table_items_v46([page], {})
+
+    assert [line.description for line in lines] == ["GROUPE EXTERIEUR", "PAC AIR/AIR"]
 
 
 def test_repeated_product_in_distinct_source_rows_is_not_extraction_duplicate():
