@@ -21,6 +21,7 @@ from jin_runtime.studio_preannotation import (
 )
 from jin_runtime.studio_security import (
     ROLE_PERMISSIONS,
+    SERVICE_PERMISSIONS,
     StudioPrincipal,
     StudioSecurityError,
     password_min_length,
@@ -82,6 +83,17 @@ def _client_ip(request: Request) -> str:
     return str(request.client.host if request.client else "")[:128]
 
 
+def _internal_extraction_auth(request: Request) -> dict[str, str]:
+    authorization = request.headers.get("authorization")
+    if authorization:
+        return {"Authorization": authorization}
+    session = request.cookies.get(_cookie_name())
+    headers = {"Cookie": f"{_cookie_name()}={session}"} if session else {}
+    if request.headers.get("x-csrf-token"):
+        headers["X-CSRF-Token"] = request.headers["x-csrf-token"]
+    return headers
+
+
 def _authenticate_bearer(request: Request, repository: StudioStore) -> StudioPrincipal:
     expected = _configured_service_token()
     header = str(request.headers.get("authorization") or "").strip()
@@ -91,7 +103,8 @@ def _authenticate_bearer(request: Request, repository: StudioStore) -> StudioPri
         token = repository.authenticate_service_token(supplied)
         if token:
             return replace(service_principal(), user_id=f"service:{token['tokenId']}",
-                           username=f"token:{token['name']}", display_name=token["name"])
+                           username=f"token:{token['name']}", display_name=token["name"],
+                           permissions=frozenset(token["permissions"]))
         if expected and hmac.compare_digest(supplied, expected):
             return service_principal()
 
@@ -103,6 +116,8 @@ def _authenticate_bearer(request: Request, repository: StudioStore) -> StudioPri
 
 
 def _authenticate(request: Request, repository: StudioStore) -> StudioPrincipal:
+    if request.headers.get("authorization"):
+        return _authenticate_bearer(request, repository)
     session_token = str(request.cookies.get(_cookie_name()) or "").strip()
     if session_token:
         principal = repository.resolve_session(session_token)
@@ -184,6 +199,7 @@ def create_studio_router(store: StudioStore | None = None) -> APIRouter:
             ],
             "hasUsers": repository.user_count() > 0,
             "serviceAccessConfigured": bool(_configured_service_token()),
+            "serviceTokenPermissions": sorted(SERVICE_PERMISSIONS),
             "mcpEndpoint": "/mcp",
         }
 
@@ -284,7 +300,7 @@ def create_studio_router(store: StudioStore | None = None) -> APIRouter:
         document_type: str | None = Form(default=None),
     ) -> JSONResponse:
         principal = _authenticate_bearer(request, repository)
-        if not principal.allows("studio.read"):
+        if not principal.allows("extraction.run"):
             raise HTTPException(status_code=403, detail="Droit insuffisant pour cette action")
         pdf = await file.read(MAX_PDF_BYTES + 1)
         if not pdf.startswith(b"%PDF-"):
@@ -300,6 +316,7 @@ def create_studio_router(store: StudioStore | None = None) -> APIRouter:
                 response = await client.post(
                     "/extract",
                     params={"view": "clean"} if view == "clean" else None,
+                    headers=_internal_extraction_auth(request),
                     files={"file": (file.filename or "document.pdf", pdf, "application/pdf")},
                     data=form,
                     timeout=None,
@@ -441,6 +458,8 @@ def create_studio_router(store: StudioStore | None = None) -> APIRouter:
     })
     async def extract_studio_document(document_id: str, request: Request) -> JSONResponse:
         principal = _authorize(request, repository, "studio.read", csrf=True)
+        if not principal.allows("extraction.run"):
+            raise HTTPException(status_code=403, detail="Droit insuffisant pour cette action")
         try:
             document = repository.get_document(document_id)
             pdf_path = repository.pdf_path(document_id)
@@ -452,6 +471,7 @@ def create_studio_router(store: StudioStore | None = None) -> APIRouter:
                 with pdf_path.open("rb") as pdf:
                     response = await client.post(
                         "/extract",
+                        headers=_internal_extraction_auth(request),
                         files={"file": (document["filename"], pdf, "application/pdf")},
                         timeout=None,
                     )
@@ -725,7 +745,7 @@ def create_studio_router(store: StudioStore | None = None) -> APIRouter:
         if principal.auth_type != "session":
             raise HTTPException(status_code=403, detail="Une session ADMIN est requise")
         payload = await _request_json_object(request, field="Jeton")
-        if set(payload) - {"name", "expiresAt"}:
+        if set(payload) - {"name", "expiresAt", "permissions"}:
             raise HTTPException(status_code=422, detail="Champ de jeton inconnu")
         name = payload.get("name")
         if not isinstance(name, str):
@@ -733,6 +753,7 @@ def create_studio_router(store: StudioStore | None = None) -> APIRouter:
         try:
             token = repository.create_service_token(
                 name=name, expires_at=payload.get("expiresAt"), created_by=principal.username,
+                permissions=payload.get("permissions"),
                 audit_actor={"user_id": principal.user_id, "username": principal.username,
                              "client_ip": _client_ip(request)},
             )
@@ -746,18 +767,26 @@ def create_studio_router(store: StudioStore | None = None) -> APIRouter:
         if principal.auth_type != "session":
             raise HTTPException(status_code=403, detail="Une session ADMIN est requise")
         payload = await _request_json_object(request, field="Jeton")
-        if set(payload) != {"expiresAt"}:
-            raise HTTPException(status_code=422, detail="Le champ expiresAt est requis")
+        if set(payload) not in ({"expiresAt"}, {"permissions"}):
+            raise HTTPException(status_code=422, detail="Fournir uniquement expiresAt ou permissions")
         try:
-            token = repository.update_service_token_expiration(token_id, payload["expiresAt"])
+            if "permissions" in payload:
+                token = repository.update_service_token_permissions(
+                    token_id, payload["permissions"],
+                    audit_actor={"user_id": principal.user_id, "username": principal.username,
+                                 "client_ip": _client_ip(request)},
+                )
+            else:
+                token = repository.update_service_token_expiration(token_id, payload["expiresAt"])
         except StudioNotFoundError as exc:
             raise HTTPException(status_code=404, detail="Jeton introuvable") from exc
         except StudioConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except StudioSecurityError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        _audit(repository, request, principal, "service_token.update_expiration", "service_token", token_id,
-               {"expiresAt": token["expiresAt"]})
+        if "expiresAt" in payload:
+            _audit(repository, request, principal, "service_token.update_expiration", "service_token", token_id,
+                   {"expiresAt": token["expiresAt"]})
         return token
 
     @router.post("/admin/service-tokens/{token_id}/revoke")

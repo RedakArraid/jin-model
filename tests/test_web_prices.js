@@ -52,3 +52,31 @@ test('summary uses normalized parties and suppresses empty field objects', () =>
   assert.equal(context.summaryDisplayValue({ value: 'ABC' }), 'ABC');
   assert.equal(context.summaryDisplayValue(0), 0);
 });
+
+test('main extraction requires a Studio session and forwards its CSRF token', async () => {
+  const queueSource = source.match(/async function runQueue\(\) \{[\s\S]*?\n\}/)?.[0];
+  assert.ok(queueSource);
+  for (const authenticated of [false, true]) {
+    const calls = [];
+    const files = [{ status: 'pending', file: {} }];
+    const context = {
+      files, queueBusy: false, activeIdx: -1, buildTab() {}, showActive() {},
+      FormData: class { append() {} },
+      fetch: async (url, options) => {
+        calls.push({ url, options });
+        if (url === '/api/studio/auth/me') {
+          return { ok: authenticated, json: async () => ({ user: { csrfToken: 'test-csrf' } }) };
+        }
+        return { ok: true, json: async () => ({ document: {} }) };
+      },
+    };
+    vm.runInNewContext(`${queueSource}\nthis.runQueue = runQueue;`, context);
+    await context.runQueue();
+    assert.equal(files[0].status, authenticated ? 'done' : 'error');
+    assert.equal(calls.length, authenticated ? 2 : 1);
+    if (authenticated) {
+      assert.equal(calls[1].url, '/api/extract');
+      assert.equal(calls[1].options.headers['X-CSRF-Token'], 'test-csrf');
+    }
+  }
+});

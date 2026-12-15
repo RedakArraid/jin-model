@@ -40,7 +40,7 @@ data/learning/jin-field-weak-router-v2-cpu.joblib
 Endpoint:
 
 ```bash
-curl -F "file=@commande.pdf" http://localhost:8080/api/learning/field-route
+curl -H "Authorization: Bearer $JIN_EXTRACT_TOKEN" -F "file=@commande.pdf" http://localhost:8080/api/learning/field-route
 ```
 
 `/extract` adds a non-destructive `weak_field_suggestions` block when the model is mounted.

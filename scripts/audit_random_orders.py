@@ -16,6 +16,12 @@ from typing import Any
 
 import httpx
 
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from jin_runtime.studio_service_auth import extraction_client_headers
+
 
 ORDER_TYPES = {"purchase_order", "purchase_order_with_terms"}
 VAT_KEY_NAMES = {"vat_number", "vat_id", "tva_number", "tax_id", "intracom_vat"}
@@ -833,7 +839,7 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             reusable = {}
     bundle = []
-    with httpx.Client(timeout=240) as client:
+    with httpx.Client(timeout=240, headers=extraction_client_headers()) as client:
         for index, (digest, path) in enumerate(selected, 1):
             previous = reusable.get(index)
             if (

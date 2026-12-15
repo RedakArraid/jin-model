@@ -4,8 +4,9 @@ import json
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, File, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
+from fastapi.security import APIKeyCookie
 
 from jin_runtime import __version__
 from jin_runtime.learning import StatisticalAddressLearner
@@ -30,7 +31,8 @@ from jin_runtime.generic_document_fields import enrich_generic_document_fields
 from jin_runtime.commercial_references import enrich_commercial_references
 from jin_runtime.grouped_order_fields import enrich_grouped_order_fields
 from jin_runtime.quotation_fields import extract_quotation
-from jin_runtime.studio_api import create_studio_router
+from jin_runtime.studio_api import _STUDIO_BEARER_SCHEME, _authorize, _cookie_name, create_studio_router
+from jin_runtime.studio_store import StudioStore
 from uda import api as core_api
 
 core_app = core_api.app
@@ -46,7 +48,9 @@ document_router = CorpusDocumentRouter()
 pdf_router = CpuPdfRouter()
 field_router = WeakFieldRouter()
 ban_reference = LocalBanReference()
-app.include_router(create_studio_router())
+studio_store = StudioStore()
+app.include_router(create_studio_router(studio_store))
+_STUDIO_SESSION_SCHEME = APIKeyCookie(name=_cookie_name(), scheme_name="StudioSession", auto_error=False)
 
 
 def _forward_headers(request: Request) -> dict[str, str]:
@@ -83,7 +87,8 @@ def _startup_learning() -> None:
 
 
 @app.get("/learning/status")
-def learning_status() -> dict[str, Any]:
+def learning_status(request: Request) -> dict[str, Any]:
+    _authorize(request, studio_store, "studio.read")
     status = learner.status()
     status["feedback_ingestion"] = {
         "enabled": feedback_ingestion_enabled(),
@@ -106,7 +111,8 @@ def get_clean_output_schema() -> dict[str, Any]:
 
 
 @app.post("/learning/document-route")
-def document_route(payload: dict[str, Any]) -> dict[str, Any]:
+def document_route(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
+    _authorize(request, studio_store, "extraction.run", csrf=True)
     prediction = document_router.predict(
         filename=str(payload.get("filename") or ""),
         subject=str(payload.get("subject") or ""),
@@ -135,7 +141,8 @@ async def _uploaded_pdf(request: Request) -> tuple[bytes | None, str | None]:
 
 
 @app.post("/learning/pdf-route")
-async def pdf_document_route(file: UploadFile = File(...)) -> Response:
+async def pdf_document_route(request: Request, file: UploadFile = File(...)) -> Response:
+    _authorize(request, studio_store, "extraction.run", csrf=True)
     if not pdf_router.loaded:
         return JSONResponse(
             status_code=503,
@@ -150,7 +157,8 @@ async def pdf_document_route(file: UploadFile = File(...)) -> Response:
 
 
 @app.post("/learning/field-route")
-async def field_document_route(file: UploadFile = File(...)) -> Response:
+async def field_document_route(request: Request, file: UploadFile = File(...)) -> Response:
+    _authorize(request, studio_store, "extraction.run", csrf=True)
     if not field_router.loaded:
         return JSONResponse(
             status_code=503,
@@ -199,8 +207,14 @@ async def health(request: Request) -> Response:
     return JSONResponse(status_code=response.status_code, content=payload)
 
 
-@app.api_route("/extract", methods=["POST"])
+@app.api_route("/extract/", methods=["POST"], include_in_schema=False)
+@app.api_route(
+    "/extract", methods=["POST"],
+    dependencies=[Depends(_STUDIO_BEARER_SCHEME), Depends(_STUDIO_SESSION_SCHEME)],
+    description="Requires extraction.run. Browser sessions must send X-CSRF-Token.",
+)
 async def extract(request: Request) -> Response:
+    _authorize(request, studio_store, "extraction.run", csrf=True)
     response = await _call_core(request, "/extract")
     if response.status_code >= 400 or "application/json" not in response.headers.get("content-type", ""):
         return _response_from_core(response)
@@ -254,4 +268,8 @@ async def extract(request: Request) -> Response:
     include_in_schema=False,
 )
 async def proxy_other_core_routes(request: Request, path: str) -> Response:
+    if path.strip("/") == "extract":
+        _authorize(request, studio_store, "extraction.run", csrf=True)
+    if path.strip("/") == "feedback/stats":
+        _authorize(request, studio_store, "studio.read")
     return _response_from_core(await _call_core(request, "/" + path))

@@ -25,6 +25,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from training.annotations.bootstrap_from_extractions import annotate_one
+from jin_runtime.studio_service_auth import extraction_client_headers
 
 
 def _sha256(path: Path) -> str:
@@ -104,7 +105,7 @@ def main(argv: list[str] | None = None) -> int:
     sample = _read_sample(args.sample_file)
     records = []
     errors = []
-    with httpx.Client(timeout=300) as client:
+    with httpx.Client(timeout=300, headers=extraction_client_headers()) as client:
         for index, relative in enumerate(sample, 1):
             pdf_path = (source_root / Path(*relative.split("/"))).resolve()
             try:

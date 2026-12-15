@@ -305,10 +305,22 @@
               <input id="newServiceTokenExpiry" type="datetime-local" step="1" />
             </label>
             <button id="createServiceTokenButton" class="button primary" type="submit">Créer le jeton</button>
+            <fieldset id="newServiceTokenPermissions" class="role-picker named-token-permissions">
+              <legend>Droits du jeton</legend>
+              <label><input type="checkbox" value="extraction.run" checked /> Extraction</label>
+              <label><input type="checkbox" value="studio.read" /> Lecture Studio</label>
+              <label><input type="checkbox" value="documents.write" /> Import de documents</label>
+              <label><input type="checkbox" value="annotations.draft" /> Brouillons d’annotation</label>
+              <label><input type="checkbox" value="annotations.validate" /> Validation d’annotations</label>
+              <label><input type="checkbox" value="datasets.write" /> Création de datasets</label>
+              <label><input type="checkbox" value="training.write" /> Entraînements</label>
+              <label><input type="checkbox" value="mcp.full" /> MCP complet</label>
+            </fieldset>
+            <p class="named-token-permissions-warning">MCP complet donne accès à toutes les opérations de service MCP, indépendamment des autres droits.</p>
           </form>
           <div class="named-token-list-wrap">
             <table class="named-token-table">
-              <thead><tr><th>Nom</th><th>État</th><th>Créé le</th><th>Expiration</th><th>Actions</th></tr></thead>
+              <thead><tr><th>Nom</th><th>État</th><th>Droits</th><th>Créé le</th><th>Expiration</th><th>Actions</th></tr></thead>
               <tbody id="namedServiceTokens"></tbody>
             </table>
             <p id="namedServiceTokensEmpty" class="muted-text hidden">Aucun jeton nommé.</p>

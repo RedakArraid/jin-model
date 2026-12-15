@@ -15,7 +15,8 @@ from jin_runtime.feedback_auth import (
 from jin_runtime.feedback_http import feedback_response
 from jin_runtime.pdf_cpu_router import CpuPdfRouter
 from jin_runtime.weak_field_router import WeakFieldRouter
-from jin_runtime.studio_api import create_studio_router
+from jin_runtime.studio_api import _authorize, create_studio_router
+from jin_runtime.studio_store import StudioStore
 
 app = FastAPI(
     title="JIN Model Standalone Learning API",
@@ -30,7 +31,8 @@ learner = StatisticalAddressLearner()
 document_router = CorpusDocumentRouter()
 pdf_router = CpuPdfRouter()
 field_router = WeakFieldRouter()
-app.include_router(create_studio_router())
+studio_store = StudioStore()
+app.include_router(create_studio_router(studio_store))
 
 
 @app.on_event("startup")
@@ -56,7 +58,8 @@ def health() -> dict[str, Any]:
 
 
 @app.get("/learning/status")
-def learning_status() -> dict[str, Any]:
+def learning_status(request: Request) -> dict[str, Any]:
+    _authorize(request, studio_store, "studio.read")
     status = learner.status()
     status["feedback_ingestion"] = {
         "enabled": feedback_ingestion_enabled(),
@@ -68,7 +71,8 @@ def learning_status() -> dict[str, Any]:
 
 
 @app.post("/learning/document-route")
-def document_route(payload: dict[str, Any]) -> dict[str, Any]:
+def document_route(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
+    _authorize(request, studio_store, "extraction.run", csrf=True)
     prediction = document_router.predict(
         filename=str(payload.get("filename") or ""),
         subject=str(payload.get("subject") or ""),
@@ -86,7 +90,8 @@ async def _pdf_bytes(file: UploadFile) -> bytes:
 
 
 @app.post("/learning/pdf-route")
-async def pdf_document_route(file: UploadFile = File(...)) -> Response:
+async def pdf_document_route(request: Request, file: UploadFile = File(...)) -> Response:
+    _authorize(request, studio_store, "extraction.run", csrf=True)
     if not pdf_router.loaded:
         return JSONResponse(
             status_code=503,
@@ -103,7 +108,8 @@ async def pdf_document_route(file: UploadFile = File(...)) -> Response:
 
 
 @app.post("/learning/field-route")
-async def field_document_route(file: UploadFile = File(...)) -> Response:
+async def field_document_route(request: Request, file: UploadFile = File(...)) -> Response:
+    _authorize(request, studio_store, "extraction.run", csrf=True)
     if not field_router.loaded:
         return JSONResponse(
             status_code=503,
@@ -120,7 +126,8 @@ async def field_document_route(file: UploadFile = File(...)) -> Response:
 
 
 @app.post("/analyze")
-async def analyze(file: UploadFile = File(...)) -> Response:
+async def analyze(request: Request, file: UploadFile = File(...)) -> Response:
+    _authorize(request, studio_store, "extraction.run", csrf=True)
     try:
         data = await _pdf_bytes(file)
     except ValueError as exc:

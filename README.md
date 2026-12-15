@@ -107,9 +107,12 @@ runtime global Docker Desktop incompatible. Surcharge possible avec
 
 4. Teste :
 
+Configure `JIN_EXTRACT_TOKEN` avec un jeton de service disposant du droit
+`extraction.run` (voir [JIN Studio](docs/JIN_STUDIO.md)).
+
 ```bash
 curl http://localhost:8000/health
-curl -F "file=@commande.pdf" http://localhost:8000/analyze
+curl -H "Authorization: Bearer $JIN_EXTRACT_TOKEN" -F "file=@commande.pdf" http://localhost:8000/analyze
 ```
 
 Pour le mode complet `/extract`, prépare d'abord le moteur cœur avec `./prepare-model.sh <jin-core-engine.zip>`, puis utilise `docker compose up --build`.
@@ -300,8 +303,8 @@ Le ZIP moteur doit contenir `requirements.txt` et le package `uda/`. `prepare-mo
 
 ```bash
 curl http://localhost:8080/api/health
-curl -F "file=@commande.pdf" http://localhost:8080/api/extract
-curl http://localhost:8080/api/learning/status
+curl -H "Authorization: Bearer ${JIN_EXTRACT_TOKEN}" -F "file=@commande.pdf" http://localhost:8080/api/extract
+curl -H "Authorization: Bearer ${JIN_STUDIO_REMOTE_TOKEN}" http://localhost:8080/api/learning/status
 curl -X POST http://localhost:8080/api/feedback \
   -H "Authorization: Bearer ${JIN_FEEDBACK_TOKEN}" \
   -H "Content-Type: application/json" \
@@ -496,7 +499,7 @@ lignes, frais, totaux, qualité et preuves. Les détails OCR restent dans la
 réponse historique pour le diagnostic. Pour recevoir uniquement le contrat :
 
 ```bash
-curl -F "file=@commande.pdf" "http://localhost:8080/api/extract?view=clean"
+curl -H "Authorization: Bearer ${JIN_EXTRACT_TOKEN}" -F "file=@commande.pdf" "http://localhost:8080/api/extract?view=clean"
 ```
 
 Le schéma JSON formel du contrat courant est disponible sur

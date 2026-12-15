@@ -1,0 +1,99 @@
+CONNEXION A L'API JIN MODEL
+===========================
+
+1. INFORMATIONS DE CONNEXION
+
+Adresse : https://bi.bosch-homecomfort.com/api/studio/extract
+Methode : POST
+Authentification : Authorization: Bearer <jeton>
+Corps de la requete : multipart/form-data
+Champ contenant le PDF : file
+Taille maximale : 100 Mio pour la requete HTTP, y compris le multipart.
+
+Le jeton est fourni separement par l'administrateur JIN Studio. Utiliser un
+jeton nomme et personnel ; ne pas partager le meme jeton entre plusieurs clients.
+Le jeton doit etre transmis et conserve par un canal securise.
+
+IMPORTANT : demander un jeton limite au droit extraction.run si seul l'envoi
+de PDF est necessaire. Les autres droits Studio ne sont accordes que s'ils ont
+ete explicitement choisis ; les anciens jetons peuvent avoir conserve leurs
+droits complets. Ne pas deposer le jeton dans du code source ni dans un journal.
+
+2. FORMAT DE LA REPONSE
+
+JSON normalise :
+https://bi.bosch-homecomfort.com/api/studio/extract?view=clean
+
+JSON complet, incluant la vue normalisee, le texte brut et les tableaux :
+https://bi.bosch-homecomfort.com/api/studio/extract?view=full
+
+Pour obtenir uniquement les tableaux bruts, demander la vue full puis extraire
+sa propriete tables cote client. L'API ne propose pas de parametre view=tables.
+
+Sans parametre view, le JSON complet est renvoye. Les champs du JSON normalise
+suivent le contrat jin-clean-extraction-v3. Pour une commande, les principales
+informations sont dans order, et les lignes dans order.line_items. Pour une
+offre, consulter quotation. La decision se trouve dans quality.decision et
+les motifs de verification dans quality.review_reasons.
+
+REVIEW_REQUIRED signifie qu'une verification humaine est necessaire.
+CHECKS_PASSED indique que les controles automatiques sont satisfaits, mais ne
+garantit pas que toutes les valeurs sont exactes.
+
+3. EXEMPLE WINDOWS POWERSHELL
+
+Remplacer le chemin du PDF par celui du fichier a traiter. Le jeton sera
+demande sans etre affiche pendant la saisie. Ne pas le coller dans le script.
+Choisir $mode : clean (normalise), full (complet) ou tables (tableaux seuls).
+
+$pdf = 'C:\chemin\commande.pdf'
+$mode = 'clean'
+if ($mode -notin @('clean', 'full', 'tables')) { throw 'Mode invalide' }
+$view = if ($mode -eq 'clean') { 'clean' } else { 'full' }
+$url = "https://bi.bosch-homecomfort.com/api/studio/extract?view=$view"
+$secureToken = Read-Host 'Jeton API JIN' -AsSecureString
+$token = [System.Net.NetworkCredential]::new('', $secureToken).Password
+$auth = "Authorization: Bearer $token"
+try {
+    $json = curl.exe --fail --silent --show-error -H $auth -F "file=@$pdf" $url
+    if ($LASTEXITCODE -ne 0) { throw "La requete API a echoue : code $LASTEXITCODE" }
+    if ($mode -eq 'tables') {
+        $extraction = ($json -join "`n") | ConvertFrom-Json
+        $tables = @()
+        if ($null -ne $extraction.tables) { $tables = @($extraction.tables) }
+        ConvertTo-Json -InputObject $tables -Depth 100
+    } else {
+        $json
+    }
+} finally {
+    $auth = $null
+    $token = $null
+    $secureToken.Dispose()
+}
+
+Pour les tableaux seuls, remplacer $mode = 'clean' par $mode = 'tables'.
+Le resultat est un tableau JSON ; [] signifie qu'aucun tableau n'a ete extrait.
+Les tableaux sont ceux du moteur et peuvent necessiter une verification.
+Le JSON est affiche dans le terminal. Proteger son contenu s'il est copie,
+redirige vers un fichier ou ajoute a des journaux. Pendant l'execution de
+curl.exe, l'en-tete peut etre visible par des outils locaux d'inspection des
+processus ; utiliser uniquement une machine de confiance.
+
+4. STOCKAGE ET ERREURS
+
+Cette route ne cree aucun document ni aucune annotation dans Studio. Le moteur
+peut utiliser des fichiers temporaires, supprimes en fin de traitement normal
+ou apres erreur ; un arret brutal peut empecher leur nettoyage. Le client reste
+responsable de ses propres fichiers et journaux.
+
+HTTP 200 : reponse JSON obtenue ; verifier aussi quality.decision.
+HTTP 401 : jeton manquant, invalide, expire ou revoque.
+HTTP 403 : acces refuse.
+HTTP 407 : authentification du proxy reseau necessaire.
+HTTP 413 : requete trop volumineuse.
+HTTP 422 : fichier PDF ou parametre view invalide.
+HTTP 502 : moteur indisponible ou reponse incomplete.
+
+Si le serveur est inaccessible, verifier le reseau d'entreprise, le VPN et la
+configuration du proxy avec votre support. Ne pas desactiver la verification
+HTTPS. Contacter l'administrateur JIN si le jeton doit etre renouvele ou revoque.

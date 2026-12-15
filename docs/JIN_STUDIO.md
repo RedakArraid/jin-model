@@ -82,9 +82,8 @@ docker compose up -d --build api mcp web
 ```
 
 Ne pas publier directement ce port sur Internet. La cible recommandée est un
-VPN ou un pare-feu d'entreprise, complété par un reverse proxy HTTPS. Le jeton
-Bearer donne accès aux données d'annotation : il doit rester uniquement dans un
-coffre à secrets ou dans la configuration protégée du client MCP.
+VPN ou un pare-feu d'entreprise, complété par un reverse proxy HTTPS. Les jetons
+Bearer doivent rester dans un coffre à secrets ou une configuration protégée.
 
 L'ancien jeton partagé reste utilisable pour ne pas interrompre les intégrations
 existantes. Ce jeton historique peut être lu et renouvelé depuis le conteneur API :
@@ -104,13 +103,36 @@ expiré ou révoqué ne peut pas être réactivé. Les autres jetons ne sont pas
 affectés. Les dates saisies dans l'interface utilisent le fuseau du navigateur;
 l'API attend une date ISO 8601 avec fuseau et la conserve en UTC.
 
-Chaque jeton nommé dispose des mêmes permissions de service que l'ancien jeton
-Studio, notamment lecture, annotation, validation et lancement d'entraînements;
-il ne donne pas les droits de gestion des utilisateurs ou des jetons. Il est
-accepté par l'API REST et, par défaut, le MCP partagé. Si `JIN_STUDIO_MCP_TOKEN`
+L'administrateur choisit les droits à la création et peut les modifier ensuite.
+Par défaut, un nouveau jeton n'a que `extraction.run` : il peut extraire un PDF
+sans lire les documents Studio. Les autres droits sont `studio.read`,
+`documents.write`, `annotations.draft`, `annotations.validate`, `datasets.write`,
+`training.write` et `mcp.full`. Aucun ne donne la gestion des utilisateurs ou
+des jetons. Les droits de modification Studio ne donnent pas implicitement
+`studio.read`; l'ajouter si le client doit aussi consulter les documents.
+
+Les routes de routage `/learning/document-route`, `/learning/pdf-route` et
+`/learning/field-route`, ainsi que `/analyze` en mode autonome, exigent aussi
+`extraction.run`. Les diagnostics `/learning/status` et `/feedback/stats`
+exigent `studio.read`. Les sessions utilisent le contrôle CSRF pour les POST.
+
+Attention : `mcp.full` autorise toutes les opérations de service MCP,
+indépendamment des autres droits REST. Sans ce droit, un jeton nommé ne peut pas
+utiliser MCP. Si `JIN_STUDIO_MCP_TOKEN`
 définit un secret MCP distinct, seul ce secret est accepté par MCP : les jetons
 nommés restent alors valables uniquement sur l'API REST. Le journal d'audit REST
 identifie le jeton nommé; les actions MCP conservent l'identité de service MCP.
+
+Les jetons nommés créés avant cette évolution conservent tous leurs anciens
+droits, y compris MCP et l'extraction; un administrateur doit les réduire ou les
+révoquer explicitement. Les nouveaux jetons sans `permissions` reçoivent seulement
+`extraction.run`. Une liste vide ou un droit inconnu est refusé. Les droits et
+leurs modifications sont enregistrés avec leur audit, sans le secret.
+
+Lors de la mise à jour, remplacer ensemble les services API et MCP avant de
+créer des jetons limités : une ancienne version ne connaît pas les permissions
+et pourrait accorder les anciens droits complets. Préserver la base Studio et
+vérifier les droits des jetons après migration et après restauration.
 
 Le bouton **Remplacer le jeton historique** reste disponible séparément. Il
 révoque immédiatement cet ancien jeton, mais pas les jetons nommés; si MCP
@@ -144,8 +166,10 @@ Les deux façades utilisent :
 
 Les jetons nommés peuvent aussi être administrés par une session ADMIN :
 `GET /api/studio/admin/service-tokens`, `POST /api/studio/admin/service-tokens`
-(`name`, `expiresAt` facultatif), `PATCH /api/studio/admin/service-tokens/{id}`
-(`expiresAt`, date ou `null`) et `POST /api/studio/admin/service-tokens/{id}/revoke`
+(`name`, `expiresAt` et `permissions` facultatifs),
+`PATCH /api/studio/admin/service-tokens/{id}` (`expiresAt`, date ou `null`, ou
+`permissions`, liste non vide, un seul champ par requête) et
+`POST /api/studio/admin/service-tokens/{id}/revoke`
 (`confirm: true`). Le secret ne figure que dans la réponse de création. Les
 mutations exigent le jeton CSRF de session; un jeton de service ne peut pas gérer
 d'autres jetons.
@@ -191,8 +215,11 @@ formulaire `schema_json` et `document_type` sont facultatifs et transmis au
 moteur. Seul le JSON normalisé suit le schéma versionné `jin-clean-extraction-v3`;
 les autres champs du JSON complet reflètent le moteur utilisé.
 
-La route historique `/api/extract` ne bénéficie pas de cette protection Bearer;
-ne pas exposer l'instance directement sans protection réseau et reverse proxy.
+La route historique `/api/extract` exige aussi `extraction.run` : utiliser un
+Bearer ou une session Studio autorisée avec son en-tête CSRF. L'interface
+d'extraction nécessite donc une connexion à Studio. La route sans stockage
+`/api/studio/extract` exige toujours un Bearer, même avec une session. Ne pas
+exposer l'instance directement sans protection réseau et reverse proxy.
 
 Les anciennes routes `/documents/{documentId}/extraction` restent disponibles
 pour les documents déjà enregistrés dans Studio. Leur `GET` renvoie `409` si
@@ -334,6 +361,11 @@ site et par signature d'adresse de livraison afin qu'une adresse fréquente ne
 devienne pas une fausse constante du modèle.
 
 ```powershell
+# Saisir un jeton ayant le droit extraction.run, sans l'afficher.
+$secret = Read-Host "Jeton d'extraction" -AsSecureString
+$env:JIN_EXTRACT_TOKEN = [System.Net.NetworkCredential]::new('', $secret).Password
+$secret.Dispose()
+
 python scripts/select_varied_annotation_sample.py `
   "C:\chemin\vers\Commandes_ESKER\tout" `
   --count 100 `
@@ -351,6 +383,8 @@ python scripts/import_annotation_campaign_to_studio.py `
   "C:\chemin\vers\Commandes_ESKER\tout" `
   --studio-dir data/studio `
   --campaign-id ma-campagne
+
+Remove-Item Env:JIN_EXTRACT_TOKEN
 ```
 
 L'import est reprenable et idempotent : une interruption ne duplique ni le PDF
@@ -363,10 +397,14 @@ intacts, sans toucher aux validations ni aux brouillons déjà modifiés par un
 humain :
 
 ```powershell
-docker compose exec -T api python /app/scripts/reprocess_studio_documents.py `
+$secret = Read-Host "Jeton d'extraction" -AsSecureString
+$env:JIN_EXTRACT_TOKEN = [System.Net.NetworkCredential]::new('', $secret).Password
+$secret.Dispose()
+docker compose exec -T -e JIN_EXTRACT_TOKEN api python /app/scripts/reprocess_studio_documents.py `
   --studio-dir /app/data/studio `
   --endpoint http://localhost:8000/extract?view=clean `
   --confirm REPROCESS-STUDIO-DOCUMENTS
+Remove-Item Env:JIN_EXTRACT_TOKEN
 ```
 
 La commande sauvegarde SQLite avant traitement, prépare toutes les nouvelles

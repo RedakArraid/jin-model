@@ -491,8 +491,13 @@ kbd { padding: 3px 6px; border: 1px solid #c8d0dd; border-bottom-width: 2px; bor
 .service-token-card h3 { margin: 0 0 5px; }
 .service-token-card p { margin: 4px 0; }
 .named-token-form { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(180px, 1fr) minmax(200px, .7fr) auto; gap: 12px; align-items: end; }
+.named-token-permissions, .named-token-permissions-warning { grid-column: 1 / -1; }
+.named-token-permissions-warning { color: var(--warning); font-size: 12px; }
+.named-token-permissions-editor { min-width: 220px; }
+.named-token-permissions-editor summary { cursor: pointer; }
+.named-token-permissions-editor .role-picker { margin: 8px 0; }
 .named-token-list-wrap { grid-column: 1 / -1; overflow-x: auto; }
-.named-token-table { width: 100%; min-width: 700px; border-collapse: collapse; font-size: 13px; }
+.named-token-table { width: 100%; min-width: 900px; border-collapse: collapse; font-size: 13px; }
 .named-token-table th, .named-token-table td { padding: 8px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: middle; }
 .named-token-table th { color: var(--muted); font-size: 11px; text-transform: uppercase; }
 .named-token-table input { min-width: 185px; }

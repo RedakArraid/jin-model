@@ -12,26 +12,29 @@ from typing import Any, Iterable
 
 
 ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
-    "VIEWER": frozenset({"studio.read"}),
+    "VIEWER": frozenset({"studio.read", "extraction.run"}),
     "ANNOTATOR": frozenset(
-        {"studio.read", "documents.write", "annotations.draft"}
+        {"studio.read", "extraction.run", "documents.write", "annotations.draft"}
     ),
     "VALIDATOR": frozenset(
         {
             "studio.read",
+            "extraction.run",
             "documents.write",
             "annotations.draft",
             "annotations.validate",
         }
     ),
     "TRAINER": frozenset(
-        {"studio.read", "datasets.write", "training.write"}
+        {"studio.read", "extraction.run", "datasets.write", "training.write"}
     ),
     "ADMIN": frozenset({"*"}),
 }
 SERVICE_PERMISSIONS = frozenset(
     {
         "studio.read",
+        "extraction.run",
+        "mcp.full",
         "documents.write",
         "annotations.draft",
         "annotations.validate",
@@ -49,6 +52,16 @@ _SCRYPT_DKLEN = 32
 
 class StudioSecurityError(ValueError):
     """Raised when identity data does not satisfy the Studio policy."""
+
+
+def normalize_service_permissions(values: Any) -> tuple[str, ...]:
+    if values is None:
+        return ("extraction.run",)
+    if not isinstance(values, (list, tuple)) or not values:
+        raise StudioSecurityError("Choisir au moins une permission pour le jeton")
+    if any(not isinstance(value, str) or value not in SERVICE_PERMISSIONS for value in values):
+        raise StudioSecurityError("Permission de jeton inconnue ou interdite")
+    return tuple(sorted(set(values)))
 
 
 @dataclass(frozen=True)

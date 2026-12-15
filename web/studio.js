@@ -864,6 +864,7 @@ async function extractWithJinModel(file, filename = 'document.pdf') {
     method: 'POST',
     body: extractionForm,
     credentials: 'same-origin',
+    headers: { 'X-CSRF-Token': state.csrfToken },
   });
   if (!response.ok) {
     let detail = `Extraction JIN impossible (${response.status})`;
@@ -2807,6 +2808,17 @@ const roleLabels = {
   ADMIN: 'Administration',
 };
 
+const serviceTokenPermissions = [
+  ['extraction.run', 'Extraction'], ['studio.read', 'Lecture Studio'],
+  ['documents.write', 'Import de documents'], ['annotations.draft', 'Brouillons d’annotation'],
+  ['annotations.validate', 'Validation d’annotations'], ['datasets.write', 'Création de datasets'],
+  ['training.write', 'Entraînements'], ['mcp.full', 'MCP complet'],
+];
+
+function selectedServiceTokenPermissions(container) {
+  return [...container.querySelectorAll('input[type="checkbox"]:checked')].map(input => input.value);
+}
+
 function serviceTokenExpiryFromInput(value) {
   if (!value) return null;
   const date = new Date(value);
@@ -2825,7 +2837,11 @@ function serviceTokenExpiryToInput(value) {
 
 async function loadNamedServiceTokens() {
   let payload;
+  let scopedTokens;
   try {
+    const config = await api('/auth/config');
+    scopedTokens = Array.isArray(config.serviceTokenPermissions)
+      && config.serviceTokenPermissions.includes('extraction.run');
     payload = await api('/admin/service-tokens');
   } catch (error) {
     if (error.status !== 404) throw error;
@@ -2833,19 +2849,54 @@ async function loadNamedServiceTokens() {
     showMessage($('serviceTokenMessage'), 'La gestion des jetons nommés nécessite la mise à jour de l’API.', 'error');
     return;
   }
-  $('createServiceTokenButton').disabled = false;
+  $('createServiceTokenButton').disabled = !scopedTokens;
+  if (!scopedTokens) {
+    showMessage($('serviceTokenMessage'), 'La limitation des droits nécessite la mise à jour de l’API.', 'error');
+  }
   const container = $('namedServiceTokens');
   container.replaceChildren();
   const items = payload.items || [];
   $('namedServiceTokensEmpty').classList.toggle('hidden', items.length > 0);
   for (const token of items) {
     const row = document.createElement('tr');
-    for (const value of [token.name, { ACTIVE: 'Actif', EXPIRED: 'Expiré', REVOKED: 'Révoqué' }[token.status] || token.status,
-      token.createdAt ? new Date(token.createdAt).toLocaleString('fr-FR') : '—']) {
+    for (const value of [token.name, { ACTIVE: 'Actif', EXPIRED: 'Expiré', REVOKED: 'Révoqué' }[token.status] || token.status]) {
       const cell = document.createElement('td');
       cell.textContent = value;
       row.appendChild(cell);
     }
+    const permissionCell = document.createElement('td');
+    const details = document.createElement('details');
+    details.className = 'named-token-permissions-editor';
+    const summary = document.createElement('summary');
+    const selected = Array.isArray(token.permissions) ? token.permissions : [];
+    summary.textContent = `${selected.length} droit(s)`;
+    details.appendChild(summary);
+    const permissionFields = document.createElement('fieldset');
+    permissionFields.className = 'role-picker';
+    for (const [value, labelText] of serviceTokenPermissions) {
+      const label = document.createElement('label');
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.value = value;
+      input.checked = selected.includes(value);
+      input.disabled = token.status !== 'ACTIVE' || !scopedTokens;
+      label.append(input, document.createTextNode(labelText));
+      permissionFields.appendChild(label);
+    }
+    details.appendChild(permissionFields);
+    if (token.status === 'ACTIVE' && scopedTokens) {
+      const save = document.createElement('button');
+      save.type = 'button';
+      save.className = 'button secondary compact';
+      save.textContent = 'Enregistrer les droits';
+      save.addEventListener('click', () => updateNamedServiceTokenPermissions(token.tokenId, permissionFields));
+      details.appendChild(save);
+    }
+    permissionCell.appendChild(details);
+    row.appendChild(permissionCell);
+    const createdCell = document.createElement('td');
+    createdCell.textContent = token.createdAt ? new Date(token.createdAt).toLocaleString('fr-FR') : '—';
+    row.appendChild(createdCell);
     const expirationCell = document.createElement('td');
     const expiration = document.createElement('input');
     expiration.type = 'datetime-local';
@@ -2886,10 +2937,12 @@ async function createNamedServiceToken(event) {
   button.disabled = true;
   let created = false;
   try {
+    const permissions = selectedServiceTokenPermissions($('newServiceTokenPermissions'));
+    if (!permissions.length) throw new Error('Choisissez au moins un droit pour le jeton.');
     const token = await api('/admin/service-tokens', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: $('newServiceTokenName').value.trim(),
-        expiresAt: serviceTokenExpiryFromInput($('newServiceTokenExpiry').value) }),
+        expiresAt: serviceTokenExpiryFromInput($('newServiceTokenExpiry').value), permissions }),
     });
     $('serviceTokenValue').value = token.token;
     created = true;
@@ -2915,6 +2968,19 @@ async function updateNamedServiceToken(tokenId, expiration) {
       body: JSON.stringify({ expiresAt: serviceTokenExpiryFromInput(expiration) }),
     });
     showMessage($('serviceTokenMessage'), 'Expiration mise à jour.', 'success');
+    await Promise.all([loadNamedServiceTokens(), loadAuditEvents()]);
+  } catch (error) { showMessage($('serviceTokenMessage'), error.message, 'error'); }
+}
+
+async function updateNamedServiceTokenPermissions(tokenId, container) {
+  try {
+    const permissions = selectedServiceTokenPermissions(container);
+    if (!permissions.length) throw new Error('Choisissez au moins un droit pour le jeton.');
+    await api(`/admin/service-tokens/${encodeURIComponent(tokenId)}`, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ permissions }),
+    });
+    showMessage($('serviceTokenMessage'), 'Droits mis à jour.', 'success');
     await Promise.all([loadNamedServiceTokens(), loadAuditEvents()]);
   } catch (error) { showMessage($('serviceTokenMessage'), error.message, 'error'); }
 }

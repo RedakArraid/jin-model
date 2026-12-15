@@ -59,12 +59,16 @@ class BearerTokenMiddleware:
         named = None
         if not dedicated and self.store and scheme.lower() == "bearer" and supplied:
             named = await run_in_threadpool(self.store.authenticate_service_token, supplied.strip())
+        if named and "mcp.full" not in named["permissions"]:
+            response = JSONResponse({"error": "insufficient_scope"}, status_code=403)
+            await response(scope, receive, send)
+            return
         if named:
             await self.app(scope, receive, send)
             return
         named_configured = bool(
             not dedicated and self.store and any(
-                token["status"] == "ACTIVE"
+                token["status"] == "ACTIVE" and "mcp.full" in token["permissions"]
                 for token in await run_in_threadpool(self.store.list_service_tokens)
             )
         ) if not expected else False
@@ -459,7 +463,7 @@ def create_http_app(server: MCPServer | None = None) -> Starlette:
         named_configured = bool(
             not str(os.getenv("JIN_STUDIO_MCP_TOKEN") or "").strip()
             and token_store and any(
-                token["status"] == "ACTIVE"
+                token["status"] == "ACTIVE" and "mcp.full" in token["permissions"]
                 for token in await run_in_threadpool(token_store.list_service_tokens)
             )
         )

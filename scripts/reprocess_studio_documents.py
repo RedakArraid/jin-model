@@ -24,6 +24,7 @@ from jin_runtime.studio_preannotation import (
     machine_draft_payload,
 )
 from jin_runtime.studio_store import StudioStore
+from jin_runtime.studio_service_auth import extraction_client_headers
 
 
 CONFIRMATION = "REPROCESS-STUDIO-DOCUMENTS"
@@ -246,7 +247,7 @@ def main(argv: list[str] | None = None) -> int:
     validator = Draft202012Validator(clean_output_schema("v3"))
     prepared: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
     failures: list[dict[str, str]] = []
-    with httpx.Client(timeout=max(10.0, args.timeout)) as session:
+    with httpx.Client(timeout=max(10.0, args.timeout), headers=extraction_client_headers()) as session:
         for position, row in enumerate(rows, 1):
             document_id = row["document_id"]
             pdf_path = store.pdf_path(document_id)

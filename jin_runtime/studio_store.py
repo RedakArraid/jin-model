@@ -26,10 +26,12 @@ from jin_runtime.studio_masks import (
 )
 from jin_runtime.studio_security import (
     DUMMY_PASSWORD_HASH,
+    SERVICE_PERMISSIONS,
     StudioPrincipal,
     StudioSecurityError,
     hash_password,
     normalize_roles,
+    normalize_service_permissions,
     normalize_username,
     permissions_for_roles,
     random_token,
@@ -338,7 +340,8 @@ class StudioStore:
                     created_by TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     expires_at TEXT,
-                    revoked_at TEXT
+                    revoked_at TEXT,
+                    permissions_json TEXT NOT NULL DEFAULT '[]'
                 );
 
                 CREATE TABLE IF NOT EXISTS studio_audit_events (
@@ -356,6 +359,13 @@ class StudioStore:
                     ON studio_audit_events(created_at DESC);
                 """
             )
+            token_columns = {row["name"] for row in connection.execute("PRAGMA table_info(studio_service_tokens)")}
+            if "permissions_json" not in token_columns:
+                connection.execute("BEGIN IMMEDIATE")
+                token_columns = {row["name"] for row in connection.execute("PRAGMA table_info(studio_service_tokens)")}
+                if "permissions_json" not in token_columns:
+                    connection.execute("ALTER TABLE studio_service_tokens ADD COLUMN permissions_json TEXT NOT NULL DEFAULT '[]'")
+                    connection.execute("UPDATE studio_service_tokens SET permissions_json=?", (_json(sorted(SERVICE_PERMISSIONS)),))
 
     @staticmethod
     def _user(row: sqlite3.Row) -> dict[str, Any]:
@@ -688,14 +698,22 @@ class StudioStore:
         expires_at = row["expires_at"]
         expired = bool(expires_at and datetime.fromisoformat(expires_at) <= datetime.now(timezone.utc))
         status = "REVOKED" if row["revoked_at"] else "EXPIRED" if expired else "ACTIVE"
+        try:
+            stored_permissions = _loads(row["permissions_json"], [])
+            permissions = (list(normalize_service_permissions(stored_permissions))
+                           if isinstance(stored_permissions, list) else [])
+        except StudioSecurityError:
+            permissions = []
         return {
             "tokenId": row["token_id"], "name": row["name"],
             "createdBy": row["created_by"], "createdAt": row["created_at"],
             "expiresAt": expires_at, "revokedAt": row["revoked_at"], "status": status,
+            "permissions": permissions,
         }
 
     def create_service_token(
         self, *, name: str, expires_at: Any = None, created_by: str,
+        permissions: Any = None,
         audit_actor: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         if not isinstance(name, str) or not name.strip() or len(name.strip()) > 120:
@@ -704,14 +722,16 @@ class StudioStore:
         if any(ord(char) < 32 or ord(char) == 127 for char in name):
             raise StudioSecurityError("Le nom du jeton contient un caractère interdit")
         expiration = self._service_token_expiration(expires_at)
+        allowed = normalize_service_permissions(permissions)
         token = "jst_" + random_token()
         token_id = "jtoken-" + uuid.uuid4().hex
         with self._lock, self._connect() as connection:
             connection.execute(
                 """INSERT INTO studio_service_tokens
-                   (token_id, token_hash, name, created_by, created_at, expires_at)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                (token_id, token_digest(token), name, str(created_by or "unknown")[:120], utc_now(), expiration),
+                         (token_id, token_hash, name, created_by, created_at, expires_at, permissions_json)
+                         VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                     (token_id, token_digest(token), name, str(created_by or "unknown")[:120], utc_now(), expiration,
+                      _json(list(allowed))),
             )
             if audit_actor is not None:
                 connection.execute(
@@ -721,7 +741,7 @@ class StudioStore:
                        VALUES (?, ?, 'service_token.create', 'service_token', ?, ?, ?, ?)""",
                     (audit_actor.get("user_id") or None,
                      str(audit_actor.get("username") or "unknown")[:120], token_id,
-                     _json({"name": name, "expiresAt": expiration}),
+                     _json({"name": name, "expiresAt": expiration, "permissions": list(allowed)}),
                      str(audit_actor.get("client_ip") or "")[:128], utc_now()),
                 )
             row = connection.execute(
@@ -781,6 +801,39 @@ class StudioStore:
                 "UPDATE studio_service_tokens SET expires_at=? WHERE token_id=? AND revoked_at IS NULL",
                 (expiration, token_id),
             )
+            row = connection.execute(
+                "SELECT * FROM studio_service_tokens WHERE token_id=?", (token_id,)
+            ).fetchone()
+        return self._service_token(row)
+
+    def update_service_token_permissions(
+        self, token_id: str, permissions: Any, *, audit_actor: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        if permissions is None:
+            raise StudioSecurityError("Choisir au moins une permission pour le jeton")
+        allowed = normalize_service_permissions(permissions)
+        with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT * FROM studio_service_tokens WHERE token_id=?", (token_id,)
+            ).fetchone()
+            if row is None:
+                raise StudioNotFoundError(token_id)
+            if self._service_token(row)["status"] != "ACTIVE":
+                raise StudioConflictError("Un jeton révoqué ou expiré ne peut pas être modifié")
+            connection.execute("UPDATE studio_service_tokens SET permissions_json=? WHERE token_id=?",
+                               (_json(list(allowed)), token_id))
+            if audit_actor is not None:
+                connection.execute(
+                    """INSERT INTO studio_audit_events
+                       (actor_user_id, actor_username, action, target_type, target_id,
+                        details_json, client_ip, created_at)
+                       VALUES (?, ?, 'service_token.update_permissions', 'service_token', ?, ?, ?, ?)""",
+                    (audit_actor.get("user_id") or None,
+                     str(audit_actor.get("username") or "unknown")[:120], token_id,
+                     _json({"permissions": list(allowed), "expiresAt": row["expires_at"]}),
+                     str(audit_actor.get("client_ip") or "")[:128], utc_now()),
+                )
             row = connection.execute(
                 "SELECT * FROM studio_service_tokens WHERE token_id=?", (token_id,)
             ).fetchone()

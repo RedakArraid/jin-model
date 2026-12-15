@@ -9,9 +9,16 @@ import json
 from pathlib import Path
 import re
 import shutil
+import sys
 import time
 
 import httpx
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from jin_runtime.studio_service_auth import extraction_client_headers
 
 from audit_random_orders import (
     DELIVERY_LABEL_RE,
@@ -57,7 +64,7 @@ def main() -> int:
     backup = batch_dir / f"review_bundle.pre-replay-{stamp}.json"
     shutil.copy2(bundle_path, backup)
     replayed = []
-    with httpx.Client(timeout=300) as client:
+    with httpx.Client(timeout=300, headers=extraction_client_headers()) as client:
         for index in indices:
             old = items[index - 1]
             relative = str(old["filename"])

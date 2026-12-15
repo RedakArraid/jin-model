@@ -13,6 +13,11 @@ _ENV_NAMES = (
 )
 
 
+def extraction_client_headers() -> dict[str, str]:
+    token = str(os.getenv("JIN_EXTRACT_TOKEN") or "").strip()
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
 def _shared_storage_enabled() -> bool:
     return str(os.getenv("JIN_STUDIO_SHARED_STORAGE") or "").strip().lower() in {
         "1",
@@ -173,6 +178,7 @@ def service_token_status() -> dict[str, object]:
 
 
 __all__ = [
+    "extraction_client_headers",
     "configured_service_token",
     "rotate_service_token",
     "service_token_status",

@@ -71,6 +71,9 @@ make standalone
 
 API: `http://localhost:8000`
 
+Set `JIN_EXTRACT_TOKEN` to a service token with `extraction.run` for the
+analysis requests below. See [JIN Studio](JIN_STUDIO.md) for token management.
+
 Health:
 
 ```bash
@@ -80,21 +83,21 @@ curl http://localhost:8000/health
 Analyze one PDF with both the document router and field/zone/cell router:
 
 ```bash
-curl -F "file=@commande.pdf" \
+curl -H "Authorization: Bearer $JIN_EXTRACT_TOKEN" -F "file=@commande.pdf" \
   http://localhost:8000/analyze
 ```
 
 Document family / keep-review-remove only:
 
 ```bash
-curl -F "file=@commande.pdf" \
+curl -H "Authorization: Bearer $JIN_EXTRACT_TOKEN" -F "file=@commande.pdf" \
   http://localhost:8000/learning/pdf-route
 ```
 
 Weak field + spatial zone + cell suggestions:
 
 ```bash
-curl -F "file=@commande.pdf" \
+curl -H "Authorization: Bearer $JIN_EXTRACT_TOKEN" -F "file=@commande.pdf" \
   http://localhost:8000/learning/field-route
 ```
 
@@ -135,10 +138,15 @@ The full stack exposes only the Nginx frontend on the host:
 
 ```bash
 curl http://localhost:8080/api/health
-curl -F "file=@commande.pdf" http://localhost:8080/api/extract
-curl -F "file=@commande.pdf" \
+curl -H "Authorization: Bearer ${JIN_EXTRACT_TOKEN}" -F "file=@commande.pdf" http://localhost:8080/api/extract
+curl -H "Authorization: Bearer ${JIN_EXTRACT_TOKEN}" -F "file=@commande.pdf" \
   "http://localhost:8080/api/extract?view=clean"
 ```
+
+Use a Studio service token with the `extraction.run` permission. Existing
+scripts that call the extraction endpoint read `JIN_EXTRACT_TOKEN` from their
+environment. Browser users must sign in to Studio first; the extraction UI uses
+the session CSRF token.
 
 The API container is intentionally reachable only through the internal Docker
 network in full mode.

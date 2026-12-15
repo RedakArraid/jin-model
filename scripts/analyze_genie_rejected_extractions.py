@@ -10,9 +10,16 @@ import collections
 import hashlib
 import json
 from pathlib import Path
+import sys
 
 import fitz
 import httpx
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from jin_runtime.studio_service_auth import extraction_client_headers
 
 
 def _read_json(path: Path):
@@ -64,7 +71,7 @@ def main() -> None:
     extraction_dir = root / "review_campaign" / "extractions"
     records = []
     errors = []
-    with httpx.Client(timeout=600) as client:
+    with httpx.Client(timeout=600, headers=extraction_client_headers()) as client:
         for index, name in enumerate(sample, 1):
             path = root / "pdf" / name
             digest = _digest(path)

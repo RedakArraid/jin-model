@@ -53,8 +53,9 @@ def test_named_tokens_work_for_shared_mcp_and_revoke_independently(tmp_path, mon
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("JIN_STUDIO_MCP_ALLOWED_HOSTS", "testserver,testserver:*")
     store = StudioStore(tmp_path / "studio")
-    first = store.create_service_token(name="Client A", created_by="admin")
-    second = store.create_service_token(name="Client B", created_by="admin")
+    first = store.create_service_token(name="Client A", created_by="admin", permissions=["mcp.full"])
+    second = store.create_service_token(name="Client B", created_by="admin", permissions=["mcp.full"])
+    limited = store.create_service_token(name="Extraction", created_by="admin")
     mcp_store = StudioStore(tmp_path / "studio")
     app = create_http_app(create_mcp_server(mcp_store))
     request = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
@@ -64,10 +65,15 @@ def test_named_tokens_work_for_shared_mcp_and_revoke_independently(tmp_path, mon
     with TestClient(app) as client:
         assert client.get("/health").json()["tokenConfigured"] is True
         assert client.post("/mcp", headers=_headers("invalid"), json=request).status_code == 401
+        assert client.post("/mcp", headers=_headers(limited["token"]), json=request).status_code == 403
         assert client.post("/mcp", headers=_headers(first["token"]), json=request).status_code == 200
         store.revoke_service_token(first["tokenId"])
         assert client.post("/mcp", headers=_headers(first["token"]), json=request).status_code == 401
         assert client.post("/mcp", headers=_headers(second["token"]), json=request).status_code == 200
+        store.update_service_token_permissions(limited["tokenId"], ["extraction.run", "mcp.full"])
+        assert client.post("/mcp", headers=_headers(limited["token"]), json=request).status_code == 200
+        store.update_service_token_permissions(limited["tokenId"], ["extraction.run"])
+        assert client.post("/mcp", headers=_headers(limited["token"]), json=request).status_code == 403
         monkeypatch.setenv("JIN_STUDIO_MCP_TOKEN", "dedicated-token")
         assert client.post("/mcp", headers=_headers(second["token"]), json=request).status_code == 401
         assert client.post("/mcp", headers=_headers("dedicated-token"), json=request).status_code == 200

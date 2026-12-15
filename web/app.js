@@ -358,7 +358,14 @@ async function runQueue() {
   try {
     const fd = new FormData();
     fd.append('file', files[i].file);
-    const resp = await fetch('/api/extract', { method: 'POST', body: fd });
+    const sessionResponse = await fetch('/api/studio/auth/me', { credentials: 'same-origin' });
+    if (!sessionResponse.ok) throw new Error('Connectez-vous à JIN Studio avant de lancer une extraction.');
+    const session = await sessionResponse.json();
+    if (!session.user?.csrfToken) throw new Error('Session Studio invalide : reconnectez-vous.');
+    const resp = await fetch('/api/extract', {
+      method: 'POST', body: fd, credentials: 'same-origin',
+      headers: { 'X-CSRF-Token': session.user.csrfToken },
+    });
     const body = await resp.json();
     if (!resp.ok) throw new Error(body.detail || JSON.stringify(body));
     files[i].result = body;

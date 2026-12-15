@@ -54,18 +54,20 @@ test('a created token remains available if refreshing the list fails', async () 
     createServiceTokenButton: { disabled: false },
     newServiceTokenName: { value: 'Client' }, newServiceTokenExpiry: { value: '' },
     serviceTokenValue: { value: '', type: '' }, toggleServiceTokenButton: {},
-    createServiceTokenForm: { reset() {} }, serviceTokenMessage: {},
+    createServiceTokenForm: { reset() {} }, serviceTokenMessage: {}, newServiceTokenPermissions: {},
   };
   let message = '';
+  let submitted = null;
   const context = {
-    $: id => elements[id], api: async () => ({ token: 'test-secret' }),
-    serviceTokenExpiryFromInput: () => null, renderConnectionConfigs() {},
+    $: id => elements[id], api: async (_path, options) => { submitted = JSON.parse(options.body); return { token: 'test-secret' }; },
+    serviceTokenExpiryFromInput: () => null, selectedServiceTokenPermissions: () => ['extraction.run'], renderConnectionConfigs() {},
     loadNamedServiceTokens: async () => { throw new Error('network'); },
     loadAuditEvents: async () => {}, showMessage: (_element, text) => { message = text; },
   };
   vm.runInNewContext(`${create}\nthis.create = createNamedServiceToken;`, context);
   await context.create({ preventDefault() {} });
   assert.equal(elements.serviceTokenValue.value, 'test-secret');
+  assert.deepEqual(submitted.permissions, ['extraction.run']);
   assert.equal(elements.createServiceTokenButton.disabled, false);
   assert.match(message, /Jeton créé.*Copiez le secret/);
 });
@@ -105,6 +107,42 @@ test('named token management degrades gracefully with an older API', async () =>
   assert.match(message, /mise à jour de l’API/);
 });
 
+test('named token permissions are disabled when an older API cannot enforce them', async () => {
+  const load = js.match(/async function loadNamedServiceTokens\(\) \{[\s\S]*?\n\}/)?.[0];
+  assert.ok(load);
+  const button = { disabled: false };
+  let message = '';
+  const elements = {
+    createServiceTokenButton: button, serviceTokenMessage: {},
+    namedServiceTokens: { replaceChildren() {} },
+    namedServiceTokensEmpty: { classList: { toggle() {} } },
+  };
+  const context = {
+    api: async path => path === '/auth/config' ? { roles: [] } : { items: [] },
+    $: id => elements[id], showMessage: (_element, text) => { message = text; },
+  };
+  vm.runInNewContext(`${load}\nthis.load = loadNamedServiceTokens;`, context);
+  await context.load();
+  assert.equal(button.disabled, true);
+  assert.match(message, /limitation des droits nécessite la mise à jour/);
+});
+
+test('named token permission edits target only the selected token', async () => {
+  const update = js.match(/async function updateNamedServiceTokenPermissions\(tokenId, container\) \{[\s\S]*?\n\}/)?.[0];
+  assert.ok(update);
+  const requests = [];
+  const context = {
+    selectedServiceTokenPermissions: () => ['extraction.run', 'studio.read'],
+    api: async (url, options) => { requests.push({ url, options }); },
+    showMessage() {}, $: () => ({}), loadNamedServiceTokens: async () => {}, loadAuditEvents: async () => {},
+  };
+  vm.runInNewContext(`${update}\nthis.update = updateNamedServiceTokenPermissions;`, context);
+  await context.update('token/1', {});
+  assert.equal(requests[0].url, '/admin/service-tokens/token%2F1');
+  assert.equal(requests[0].options.method, 'PATCH');
+  assert.deepEqual(JSON.parse(requests[0].options.body), { permissions: ['extraction.run', 'studio.read'] });
+});
+
 test('JIN Studio imports the normalized extraction and reads full extractions correctly', async () => {
   const rootSource = js.match(/function studioExtractionRoot\(extraction\) \{[\s\S]*?\n\}/)?.[0];
   const extractSource = js.match(/async function extractWithJinModel\(file, filename = 'document\.pdf'\) \{[\s\S]*?\n\}/)?.[0];
@@ -113,6 +151,7 @@ test('JIN Studio imports the normalized extraction and reads full extractions co
   const requests = [];
   const context = {
     FormData: class { append() {} },
+    state: { csrfToken: 'test-csrf' },
     fetch: async (url, options) => {
       requests.push({ url, options });
       return { ok: true, json: async () => ({ normalized_output: { order: {} }, raw_text: 'OCR' }) };
@@ -122,6 +161,7 @@ test('JIN Studio imports the normalized extraction and reads full extractions co
   const result = await context.extract('pdf', 'commande.pdf');
   assert.equal(requests[0].url, '/api/extract?view=clean');
   assert.equal(requests[0].options.method, 'POST');
+  assert.equal(requests[0].options.headers['X-CSRF-Token'], 'test-csrf');
   assert.equal(result.raw_text, 'OCR');
   assert.equal(context.root(result), result.normalized_output);
   const legacy = { order: {} };
